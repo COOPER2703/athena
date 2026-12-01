@@ -1,0 +1,113 @@
+name: Release
+
+# Un tag `v*` construit l'artefact autonome du Déploiement local (#218), le
+# vérifie dans un conteneur propre, puis publie trois assets à noms fixes sur
+# ce dépôt public. `workflow_dispatch` permet de reconstruire une version
+# (reprise après un échec de publication). Aucun secret de dépôt : le
+# GITHUB_TOKEN suffit.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version à publier (ex. 0.2.0 ou v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ATHENA_VERIFY_IMAGE: debian:trixie-slim
+
+jobs:
+  release:
+    name: Archive et publication
+    runs-on: ubuntu-latest
+    # Le build télécharge torch CPU, le wheelhouse et le modèle, puis vérifie
+    # le démarrage dans un conteneur Debian : compter une trentaine de minutes.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Déterminer la version et le tag
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            raw="${INPUT_VERSION}"
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          version="${raw#v}"
+          [[ -n "${version}" ]] || { echo "version vide" >&2; exit 1; }
+          [[ "${version}" =~ ^[A-Za-z0-9._+-]+$ ]] \
+            || { echo "version invalide : ${version}" >&2; exit 1; }
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Préparer BuildKit
+        uses: docker/setup-buildx-action@v3
+
+      - name: Construire l'archive
+        run: |
+          bash packaging/build-release.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --out dist \
+            --no-verify
+
+      - name: Vérifier l'archive dans un conteneur propre
+        run: |
+          bash packaging/verify-archive.sh \
+            --archive dist/athena-linux-x86_64.tar.gz \
+            --image "${ATHENA_VERIFY_IMAGE}"
+
+      - name: Publier les trois assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          tag="${{ steps.version.outputs.tag }}"
+          assets=(
+            dist/athena-linux-x86_64.tar.gz
+            dist/install.sh
+            dist/SHA256SUMS
+          )
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            # Reprise d'une release existante : les noms restent fixes.
+            gh release upload "${tag}" "${assets[@]}" --clobber
+          else
+            gh release create "${tag}" "${assets[@]}" \
+              --target "${GITHUB_SHA}" \
+              --title "Athena ${tag}" \
+              --notes "Archive autonome du Déploiement local (Linux x86_64). Vérifiez SHA256SUMS avant d'installer."
+          fi
+
+      - name: Résumé
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          tag="${{ steps.version.outputs.tag }}"
+          {
+            echo "## Athena ${tag}"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            ls -lh dist/athena-linux-x86_64.tar.gz
+            echo
+            echo "Assets : \`athena-linux-x86_64.tar.gz\`, \`install.sh\`, \`SHA256SUMS\`."
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -1,0 +1,38 @@
+# Contexte de build de `packaging/Dockerfile.release` (#218).
+#
+# Il diffère du `.dockerignore` racine : l'archive a besoin de `client/` (le
+# wheel `athena` l'embarque) et de `install.sh`, que l'Image Docker du Serveur
+# exclut. On écarte uniquement ce qui est gros, secret ou sans usage.
+
+.git
+.github
+.gitignore
+.venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+*.egg-info
+
+.env
+*.db
+*.db-wal
+*.db-shm
+master.key
+logs/
+plugins.json
+legacy/
+
+web/node_modules
+web/dist
+web/test-results
+web/playwright-report
+web/blob-report
+node_modules
+
+protocol/generated
+
+docs/
+e2e/
+
+# Les tests ne servent pas à construire le wheel ni l'archive.
+**/tests/
