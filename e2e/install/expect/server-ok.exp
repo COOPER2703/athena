@@ -1,0 +1,45 @@
+#!/usr/bin/expect -f
+#
+# Pilote le vrai install.sh par un pty, comme un utilisateur devant un
+# terminal. Il n'y a aucune invite dans #219, mais passer par expect dès
+# maintenant prépare le mode Console (#221) et headless (#222).
+#
+# Usage : server-ok.exp <archive.tar.gz> [log]
+# Sortie : 0 si install.sh rend 0, sinon son code (ou 1 sur délai).
+
+set timeout 1800
+
+if {[llength $argv] < 1} {
+    puts stderr "usage : server-ok.exp <archive.tar.gz> \[log\]"
+    exit 2
+}
+
+set archive [lindex $argv 0]
+if {[llength $argv] >= 2} {
+    set logfile [lindex $argv 1]
+} else {
+    set logfile ""
+}
+if {$logfile ne ""} {
+    log_file -a $logfile
+}
+
+spawn bash /work/install.sh --archive $archive
+
+expect {
+    eof {}
+    timeout {
+        puts stderr "ECHEC : install.sh n'a pas terminé dans le délai imparti."
+        exit 1
+    }
+}
+
+set result [wait]
+set code [lindex $result 3]
+
+if {$code != 0} {
+    puts stderr "ECHEC : install.sh a rendu le code $code."
+    exit $code
+}
+
+exit 0

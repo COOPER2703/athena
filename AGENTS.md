@@ -236,6 +236,33 @@ d'orchestration. Le contrat avec l'orchestrateur (variables à fournir, UID `100
 Traefik, pièges de routage) est `docs/deploiement.md` — à lire avant de toucher au
 `Dockerfile` ou à la configuration de déploiement.
 
+### Déploiement local
+
+Le **Déploiement local** (#217) est le chemin d'un poste personnel : une archive
+autonome, un service systemd au boot, pas de Docker sur l'hôte. `install.sh` installe et
+active le Serveur depuis `athena-linux-x86_64.tar.gz` ; le client desktop, les modes
+Console/headless et le cycle de vie arrivent par les tickets #220 à #223.
+
+- Chemins : `/opt/athena/releases/<version>/` derrière `/opt/athena/current` (bascule
+  atomique), `/opt/athena/models` partagé ; état `/var/lib/athena`, journaux
+  `/var/log/athena`, cache `/var/cache/athena`, configuration `/etc/athena/athena.env`
+  (`0640 root:athena`).
+- Compte système `athena` sans login ; unité système durcie
+  `packaging/systemd/athena.service`, installée en `/etc/systemd/system/athena.service`.
+  Les Surfaces sont épinglées sur `127.0.0.1` (dont `WS_HOST`, dont le défaut de code est
+  `0.0.0.0`).
+- L'installeur refuse root et vérifie systemd, la distribution, les ports 8765 à 8768 et
+  l'espace disque **avant toute écriture** ; il escalade par `sudo` étape par étape et
+  relancer la même version est un no-op.
+- **Aucune modification de `server/`, `client/`, `protocol/` ni `web/src/`** n'est
+  attendue : le travail est packaging, unités, script, documentation et tests.
+- `make install-check` fait les contrôles légers (Bash, Python, pytest statique,
+  shellcheck) ; `make install-e2e` lance le harnais Debian en conteneur systemd, qui
+  **exige une archive réelle** (`--archive`, sinon `dist/…`). Voir `e2e/install/README.md`.
+
+Contrat complet, variables et dépannage : `docs/deploiement-local.md` ; décisions :
+ADR-0028 (artefact et déploiement natif) et ADR-0029 (Compte système et sandbox).
+
 ### Pages Notion
 
 Le plugin `plugins/notion/` expose six Tools de page adossés à la REST Notion.

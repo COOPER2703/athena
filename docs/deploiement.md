@@ -307,8 +307,9 @@ Invariants :
    d'Installation affiche ensuite la **clé maître** une seule fois : la sauvegarder avec
    `settings.db` avant de continuer.
 5. Saisir la **clé Gemini** dans les Réglages ; elle est validée par un appel réel avant
-   d'être chiffrée dans `settings.db`. L'Installation se termine sans redémarrage, mais le
-   transport, le Webhook et Gemini ne s'ouvrent qu'au **redémarrage** du processus
+   d'être chiffrée dans `settings.db`. La **première** clé active les Surfaces **à chaud**,
+   sans redémarrage (ADR-0026) : l'Installation se termine et la Conversation répond
+   immédiatement. Une clé **remplacée** après installation attend, elle, un redémarrage
    (`restart_required` est exposé par `GET /api/session`).
 6. Créer les Jetons d'accès depuis la Console :
    - nature **`client`** → pour le Client desktop, saisi sur sa page locale de couplage

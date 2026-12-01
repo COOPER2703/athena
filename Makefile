@@ -7,7 +7,7 @@ WEB_DIR ?= web
 # valeur. Surchargez avec `make release-archive RELEASE_VERSION=0.2.0`.
 RELEASE_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 
-.PHONY: generate test web web-deps web-check web-test e2e release-archive release-verify
+.PHONY: generate test web web-deps web-check web-test e2e release-archive release-verify install-e2e install-check
 
 generate:
 	$(PYTHON) protocol/proto/generate.py
@@ -48,3 +48,22 @@ release-archive:
 
 release-verify:
 	bash packaging/verify-archive.sh --archive dist/athena-linux-x86_64.tar.gz
+
+# Harnais d'installation en conteneur systemd jetable (#219). Il exige une
+# archive de release réelle (`dist/…` ou `--archive`) et refuse de faire un
+# faux succès si elle manque. Voir `e2e/install/README.md`.
+install-e2e:
+	python3 e2e/install/run.py
+
+# Contrôles légers de l'installateur, sans Docker : syntaxe Bash, compilation
+# du driver Python, tests statiques sourcés et shellcheck quand il est présent.
+install-check:
+	bash -n install.sh
+	bash -n e2e/install/run-in-container.sh
+	$(PYTHON) -m py_compile e2e/install/run.py
+	$(PYTHON) -m pytest e2e/install/tests packaging/tests
+	@if command -v shellcheck >/dev/null 2>&1; then \
+		shellcheck install.sh e2e/install/run-in-container.sh; \
+	else \
+		echo "shellcheck absent : contrôle syntaxique seulement"; \
+	fi

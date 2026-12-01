@@ -1,0 +1,282 @@
+"""Tests légers de l'installateur serveur (#219), sans Docker.
+
+Ces tests n'écrivent rien sur le système et ne lancent jamais l'installation :
+ils observent le script par ses fonctions sourçables (`BASH_SOURCE` guard) et
+lisent le template d'unité. Ils complètent ``packaging/tests`` (artefact) et le
+harnais Docker de ``e2e/install/run.py``.
+
+Lancement ::
+
+    python -m pytest e2e/install/tests
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+INSTALL_SH = REPO_ROOT / "install.sh"
+UNIT_FILE = REPO_ROOT / "packaging" / "systemd" / "athena.service"
+
+
+def run_install(*args: str) -> subprocess.CompletedProcess[str]:
+    """Exécute ``install.sh`` sans terminal de contrôle (comme un ``curl | bash``)."""
+    return subprocess.run(
+        ["bash", str(INSTALL_SH), *args],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def source_bash(code: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
+    """Source ``install.sh`` puis exécute ``code`` (le ``main`` ne doit pas partir)."""
+    env = os.environ.copy()
+    env["INSTALL_SH"] = str(INSTALL_SH)
+    env.update(extra_env)
+    return subprocess.run(
+        ["bash", "-c", 'source "$INSTALL_SH"\n' + code],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+
+
+# --- 1. Aide et syntaxe ---------------------------------------------------
+
+
+def test_help_lists_every_documented_flag() -> None:
+    result = run_install("--help")
+
+    assert result.returncode == 0, result.stderr
+    output = result.stdout + result.stderr
+    for flag in ("--archive", "--version", "--uninstall", "--purge", "--headless"):
+        assert flag in output
+
+
+def test_install_script_is_valid_bash() -> None:
+    result = subprocess.run(
+        ["bash", "-n", str(INSTALL_SH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_install_script_is_guarded_for_sourcing() -> None:
+    text = INSTALL_SH.read_text(encoding="utf-8")
+
+    assert 'if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then' in text
+    assert "main \"$@\"" in text
+
+
+def test_script_runs_when_piped_like_curl_bash() -> None:
+    """`curl … | bash` a BASH_SOURCE[0] vide : le main doit quand même partir."""
+    result = subprocess.run(
+        ["bash", "-s", "--", "--help"],
+        input=INSTALL_SH.read_text(encoding="utf-8"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Usage" in result.stdout
+
+
+# --- 2. Unité systemd -----------------------------------------------------
+
+
+REQUIRED_UNIT_DIRECTIVES = (
+    "User=athena",
+    "Group=athena",
+    "WorkingDirectory=/var/lib/athena",
+    "ExecStart=/opt/athena/current/bin/athena-server",
+    "StateDirectory=athena",
+    "LogsDirectory=athena",
+    "CacheDirectory=athena",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "PrivateTmp=yes",
+    "PrivateDevices=yes",
+    "NoNewPrivileges=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectControlGroups=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "RestrictSUIDSGID=yes",
+    "RestrictRealtime=yes",
+    "RestrictNamespaces=yes",
+    "LockPersonality=yes",
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+    "SystemCallFilter=@system-service",
+    "UMask=0027",
+    "TimeoutStopSec=30",
+    "Restart=always",
+    "RestartSec=5",
+    "StartLimitIntervalSec=60",
+    "StartLimitBurst=5",
+    "After=network-online.target",
+    "Wants=network-online.target",
+)
+
+
+@pytest.mark.parametrize("directive", REQUIRED_UNIT_DIRECTIVES)
+def test_unit_template_declares_required_directive(directive: str) -> None:
+    assert UNIT_FILE.is_file(), f"template absent : {UNIT_FILE}"
+    text = UNIT_FILE.read_text(encoding="utf-8")
+
+    assert directive in text
+
+
+def _embedded_unit_template() -> str:
+    """Extrait le heredoc ``ATHENA_UNIT`` du script pour le comparer au template."""
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    marker = "<<'ATHENA_UNIT'"
+    start = text.index(marker) + len(marker)
+    start = text.index("\n", start) + 1
+    end = text.index("\nATHENA_UNIT\n", start)
+    return text[start:end] + "\n"
+
+
+def test_embedded_unit_matches_the_packaging_template() -> None:
+    """Le template publié et le heredoc du script ne doivent pas diverger."""
+    assert UNIT_FILE.read_text(encoding="utf-8") == _embedded_unit_template()
+
+
+# --- 3. Refus de root -----------------------------------------------------
+
+
+def test_require_not_root_refuses_uid_zero() -> None:
+    result = source_bash("require_not_root 0")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "root" in (result.stdout + result.stderr)
+
+
+def test_require_not_root_accepts_a_normal_user() -> None:
+    result = source_bash("require_not_root 1000")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- 4. Détection de distribution ----------------------------------------
+
+DISTRO_CASES = (
+    ("distro-arch", "ID=arch\n", "arch"),
+    ("distro-debian", 'ID=debian\nVERSION_ID="13"\n', "debian"),
+    ("distro-ubuntu", 'ID=ubuntu\nVERSION_ID="24.04"\n', "debian"),
+    # Dérivé Arch (Omarchy, Manjaro…) reconnu par ID_LIKE.
+    ("distro-omarchy", "ID=omarchy\nID_LIKE=arch\n", "arch"),
+    # Dérivé Debian reconnu par ID_LIKE.
+    ("distro-mx", "ID=mx\nID_LIKE=\"debian\"\n", "debian"),
+)
+
+
+@pytest.mark.parametrize(("name", "content", "family"), DISTRO_CASES)
+def test_detect_distro_accepts_supported_families(
+    tmp_path: Path, name: str, content: str, family: str
+) -> None:
+    os_release = tmp_path / name
+    os_release.write_text(content, encoding="utf-8")
+
+    result = source_bash(
+        f'detect_distro "{os_release}"\nprintf "family=%s\\n" "$DISTRO_FAMILY"'
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"family={family}" in result.stdout
+
+
+def test_detect_distro_refuses_an_unknown_distribution(tmp_path: Path) -> None:
+    os_release = tmp_path / "fedora"
+    os_release.write_text("ID=fedora\n", encoding="utf-8")
+
+    result = source_bash(f'detect_distro "{os_release}"')
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "distribution" in (result.stdout + result.stderr).lower()
+
+
+# --- 5. Version demandée --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("requested", "actual", "matches"),
+    (
+        ("v1.2.3", "1.2.3", True),
+        ("1.2.3", "1.2.3", True),
+        ("latest", "9.9.9", True),
+        ("", "9.9.9", True),
+        ("1.2.3", "1.2.4", False),
+    ),
+)
+def test_version_matches_requested_tag(
+    requested: str, actual: str, matches: bool
+) -> None:
+    result = source_bash(
+        f'if version_matches "{requested}" "{actual}"; then echo oui; else echo non; fi'
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == ("oui" if matches else "non")
+
+
+# --- 6. Fichier d'environnement ------------------------------------------
+
+REQUIRED_ENV = (
+    "WS_HOST=127.0.0.1",
+    "WS_PORT=8765",
+    "ATHENA_WEBHOOK_HOST=127.0.0.1",
+    "ATHENA_WEBHOOK_PORT=8766",
+    "ATHENA_CONSOLE_HOST=127.0.0.1",
+    "ATHENA_CONSOLE_PORT=8767",
+    "ATHENA_CONSOLE_STATIC_DIR=/opt/athena/current/web/dist",
+    "ATHENA_PLUGINS_DIR=/opt/athena/current/plugins",
+    "ATHENA_PLUGINS_STATE=/var/lib/athena/plugins.json",
+    "ATHENA_AUTH_DB=/var/lib/athena/auth.db",
+    "ATHENA_MEMORY_DB=/var/lib/athena/athena_memory.db",
+    "ATHENA_SETTINGS_DB=/var/lib/athena/settings.db",
+    "ATHENA_MASTER_KEY_FILE=/var/lib/athena/master.key",
+    "ATHENA_LOG_DIR=/var/log/athena",
+    "ATHENA_RESTART_ON_APPLY=1",
+    "ATHENA_RESTART_COMMAND=systemctl restart athena",
+    "HF_HOME=/opt/athena/models",
+    "HF_HUB_OFFLINE=1",
+    "HOME=/var/lib/athena",
+    "XDG_CACHE_HOME=/var/cache/athena",
+    "PYTHONUNBUFFERED=1",
+    "PYTHONDONTWRITEBYTECODE=1",
+)
+
+
+@pytest.mark.parametrize("line", REQUIRED_ENV)
+def test_env_contents_contains_required_variable(line: str) -> None:
+    result = source_bash("env_contents")
+
+    assert result.returncode == 0, result.stderr
+    assert line in result.stdout
+
+
+def test_env_contents_pins_a_timezone() -> None:
+    result = source_bash("env_contents")
+
+    timezone_lines = [
+        line for line in result.stdout.splitlines() if line.startswith("TZ=")
+    ]
+    assert timezone_lines, result.stdout
+    assert timezone_lines[0] != "TZ="
