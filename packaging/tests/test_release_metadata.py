@@ -1,0 +1,111 @@
+"""Tests légers de l'artefact de release (#218), sans Docker.
+
+Ils couvrent le squelette d'`install.sh` : l'aide, le refus de `--purge` sans
+terminal, et la vérification SHA-256 d'une archive locale. Le build et la
+vérification en conteneur propre vivent dans `packaging/verify-archive.sh` et
+ne sont pas exécutés ici (pas de dépendance Docker dans `make test`).
+
+Lancement : ``python -m pytest packaging/tests``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+INSTALL_SH = REPO_ROOT / "install.sh"
+ASSET_NAME = "athena-linux-x86_64.tar.gz"
+
+
+def run_install(*args: str) -> subprocess.CompletedProcess[str]:
+    """Exécute `install.sh` sans terminal de contrôle (comme un `curl | bash`)."""
+    return subprocess.run(
+        ["bash", str(INSTALL_SH), *args],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def make_archive(directory: Path, version: str = "1.2.3") -> Path:
+    """Construit une archive factice au layout attendu (racine `athena/`)."""
+    archive = directory / ASSET_NAME
+    payload = (version + "\n").encode("utf-8")
+    info = tarfile.TarInfo("athena/VERSION")
+    info.size = len(payload)
+    info.mode = 0o644
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.addfile(info, io.BytesIO(payload))
+    return archive
+
+
+def write_sha256sums(archive: Path, digest: str | None = None) -> None:
+    if digest is None:
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (archive.parent / "SHA256SUMS").write_text(
+        f"{digest}  {archive.name}\n", encoding="utf-8"
+    )
+
+
+def test_help_lists_the_documented_flags() -> None:
+    result = run_install("--help")
+
+    assert result.returncode == 0, result.stderr
+    output = result.stdout + result.stderr
+    for flag in (
+        "--headless",
+        "--version",
+        "--archive",
+        "--uninstall",
+        "--purge",
+    ):
+        assert flag in output
+    assert "non encore implémentée" in output.lower()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="le script refuse root par conception")
+def test_purge_without_a_terminal_is_refused_cleanly() -> None:
+    result = run_install("--purge")
+
+    assert result.returncode == 1
+    output = (result.stdout + result.stderr).lower()
+    assert "terminal" in output
+    assert "traceback" not in output
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="le script refuse root par conception")
+def test_valid_archive_passes_checksum_and_reads_version(tmp_path: Path) -> None:
+    archive = make_archive(tmp_path, version="1.2.3")
+    write_sha256sums(archive)
+
+    result = run_install("--archive", str(archive))
+
+    output = result.stdout + result.stderr
+    # Le squelette s'arrête après extraction : l'installation elle-même est #219.
+    assert result.returncode == 2, output
+    assert "SHA-256" in output
+    assert "1.2.3" in output
+    assert "non encore implémentée" in output.lower()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="le script refuse root par conception")
+def test_a_lying_sha256sums_is_refused(tmp_path: Path) -> None:
+    archive = make_archive(tmp_path)
+    write_sha256sums(archive, digest="0" * 64)
+
+    result = run_install("--archive", str(archive))
+
+    output = (result.stdout + result.stderr).lower()
+    assert result.returncode == 1, output
+    assert "sha-256" in output
+    assert "invalide" in output
