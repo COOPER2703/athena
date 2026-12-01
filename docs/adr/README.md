@@ -36,4 +36,5 @@ Les décisions du noyau et du système restent listées ici par leur fichier :
 - `0026-installation-sans-code.md` — l'Installation au premier démarrage.
 - `0027-console-heberge-un-client-vocal.md` — le Client Console et la conversation vocale.
 - `0028-deploiement-local-natif.md` — l'artefact autonome et le déploiement natif systemd.
+- `0029-compte-systeme-et-sandbox.md` — le Compte système du Serveur et sa sandbox.
 

@@ -1,9 +1,11 @@
 """Tests légers de l'artefact de release (#218), sans Docker.
 
 Ils couvrent le squelette d'`install.sh` : l'aide, le refus de `--purge` sans
-terminal, et la vérification SHA-256 d'une archive locale. Le build et la
-vérification en conteneur propre vivent dans `packaging/verify-archive.sh` et
-ne sont pas exécutés ici (pas de dépendance Docker dans `make test`).
+terminal, et la vérification SHA-256 d'une archive locale. Depuis #219, le
+script installe réellement le serveur : les fonctions d'archive sont testées
+par sourcing, sans sudo ni écriture système. Le build et la vérification en
+conteneur propre vivent dans `packaging/verify-archive.sh` et ne sont pas
+exécutés ici (pas de dépendance Docker dans `make test`).
 
 Lancement : ``python -m pytest packaging/tests``.
 """
@@ -70,7 +72,9 @@ def test_help_lists_the_documented_flags() -> None:
         "--purge",
     ):
         assert flag in output
-    assert "non encore implémentée" in output.lower()
+    # Depuis #219 le script installe le serveur ; le squelette ne s'arrête plus
+    # après extraction.
+    assert "serveur" in output.lower()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="le script refuse root par conception")
@@ -88,14 +92,33 @@ def test_valid_archive_passes_checksum_and_reads_version(tmp_path: Path) -> None
     archive = make_archive(tmp_path, version="1.2.3")
     write_sha256sums(archive)
 
-    result = run_install("--archive", str(archive))
+    # #219 fait de l'installation un vrai déploiement : on teste les fonctions
+    # d'archive par sourcing, sans toucher au système ni passer par sudo.
+    env = os.environ.copy()
+    env["INSTALL_SH"] = str(INSTALL_SH)
+    code = (
+        'source "$INSTALL_SH"\n'
+        'WORK_DIR="$(mktemp -d)"\n'
+        f'ARCHIVE_PATH="{archive}"\n'
+        f'MANIFEST_PATH="{tmp_path / "SHA256SUMS"}"\n'
+        "verify_sha256\n"
+        "extract_archive\n"
+        "read_version\n"
+        'printf "version=%s\\n" "$RELEASE_VERSION"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env=env,
+        timeout=60,
+        check=False,
+    )
 
     output = result.stdout + result.stderr
-    # Le squelette s'arrête après extraction : l'installation elle-même est #219.
-    assert result.returncode == 2, output
-    assert "SHA-256" in output
-    assert "1.2.3" in output
-    assert "non encore implémentée" in output.lower()
+    assert result.returncode == 0, output
+    assert "version=1.2.3" in output
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="le script refuse root par conception")
