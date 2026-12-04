@@ -294,12 +294,15 @@ longueur minimale lue depuis `/api/session` ; les autres navigateurs sont décon
 
 ### Parcours navigateur (E2E)
 
-Quatre parcours Playwright ferment le filet de la Console. Ils tournent sur le **build réel**
+Six parcours Playwright ferment le filet de la Console. Ils tournent sur le **build réel**
 (`web/dist`) servi par le serveur du seam partagé (`server/tests/server_harness.py`), avec
 un faux modèle injecté : Installation jusqu'à la Conversation, connexion puis un Tour texte
-avec audio et interruption, un réglage appliqué jusqu'au redémarrage, et enfin la
-conversation vocale avec un micro simulé. Aucun secret réel et aucun réseau externe : le
-validateur de Secrets et le modèle sont ceux du harnais.
+avec audio et interruption, un réglage appliqué jusqu'au redémarrage, la conversation
+vocale avec un micro simulé, puis les deux parcours du **Lancement vocal** — auto-démarrage,
+repli gestuel, occupation, non-préemption et abandon à la navigation (`voiceLaunch`), et
+traversée de l'écran de connexion ainsi qu'ignorance pendant l'Installation
+(`voiceLaunchLogin`). Aucun secret réel et aucun réseau externe : le validateur de Secrets
+et le modèle sont ceux du harnais.
 
 - `make e2e` construit la SPA, démarre un serveur de test isolé (répertoire temporaire,
   ports éphémères, clé Gemini factice) et lance Playwright depuis `web/`.

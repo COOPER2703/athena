@@ -15,8 +15,8 @@ import { sessionOccupied } from "./voiceSession";
  *
  * Il est distinct de la machine à états de la Session : `preparing` ne promet
  * rien, `fallback` dit qu'aucun Client Console n'a été créé, `busy` qu'un
- * autre Client ou un Tour tient déjà Athena. Les écrans pleins des tickets
- * #229 et #230 remplaceront seulement le rendu, pas ces phases.
+ * autre Client ou un Tour tient déjà Athena. Les écrans pleins de repli et
+ * d'occupation ne changent que le rendu, pas ces phases.
  */
 export type VoiceLaunchPhase =
   | "idle"
@@ -53,7 +53,10 @@ export interface VoiceLaunchOptions {
   entries: readonly { id: number }[];
   /** Un Tour texte local est en cours : la voix ne doit pas le chevaucher. */
   busy: boolean;
-  startAutomatically: (baselineId: number) => Promise<AutomaticVoiceStart>;
+  startAutomatically: (
+    baselineId: number,
+    signal?: AbortSignal,
+  ) => Promise<AutomaticVoiceStart>;
   /** Démarrage gestuel ordinaire, emprunté par « Réessayer » si Athena est libre. */
   startManually: () => void;
 }
@@ -98,6 +101,8 @@ export function useVoiceLaunch({
   const [visible, setVisible] = useState(pageVisible);
   const launchedRef = useRef(false);
   const retryingRef = useRef(false);
+  const launchAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
   const busyRef = useRef(busy);
   busyRef.current = busy;
@@ -140,6 +145,24 @@ export function useVoiceLaunch({
     };
   }, []);
 
+  // Quitter la Conversation pendant la préparation doit abandonner le
+  // Lancement vocal : sans cela, le flux micro s'ouvrirait et la WebSocket
+  // vocale partirait hors écran. Le report d'une microtâche laisse StrictMode
+  // rejouer son montage avant de conclure à une vraie disparition.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      queueMicrotask(() => {
+        if (mountedRef.current) {
+          return;
+        }
+        launchAbortRef.current?.abort();
+        launchAbortRef.current = null;
+      });
+    };
+  }, []);
+
   useEffect(() => {
     if (!intent || !visible || launchedRef.current) {
       return;
@@ -157,11 +180,16 @@ export function useVoiceLaunch({
     launchedRef.current = true;
     setState({ phase: "preparing", failure: null });
 
+    const controller = new AbortController();
+    launchAbortRef.current = controller;
+    const cancelled = () => controller.signal.aborted;
+
     void (async () => {
-      let occupied: boolean;
-      try {
-        occupied = sessionOccupied(await fetchStatus()) || busyRef.current;
-      } catch {
+      const occupied = await readOccupied(busyRef.current);
+      if (cancelled()) {
+        return;
+      }
+      if (occupied === null) {
         setState({ phase: "fallback", failure: "occupancy" });
         return;
       }
@@ -178,9 +206,19 @@ export function useVoiceLaunch({
       try {
         result = await startAutomatically(
           journalBaseline(entriesRef.current),
+          controller.signal,
         );
       } catch {
-        setState({ phase: "fallback", failure: "preparation" });
+        if (!cancelled()) {
+          setState({ phase: "fallback", failure: "preparation" });
+        }
+        return;
+      } finally {
+        if (launchAbortRef.current === controller) {
+          launchAbortRef.current = null;
+        }
+      }
+      if (cancelled()) {
         return;
       }
       if (result.status === "started") {
@@ -215,14 +253,10 @@ export function useVoiceLaunch({
     retryingRef.current = true;
     void (async () => {
       try {
-        let occupied: boolean;
-        try {
-          occupied = sessionOccupied(await fetchStatus()) || busyRef.current;
-        } catch {
-          // Occupation illisible : l'écran reste, rien n'est lancé au hasard.
-          return;
-        }
-        if (occupied) {
+        const occupied = await readOccupied(busyRef.current);
+        if (!mountedRef.current || occupied === null || occupied) {
+          // Occupation illisible ou toujours prise : l'écran reste, rien n'est
+          // lancé au hasard. La Session d'un autre Client n'est jamais volée.
           return;
         }
         setState(IDLE_VOICE_LAUNCH);
@@ -234,6 +268,21 @@ export function useVoiceLaunch({
   }, [startManually, state.phase]);
 
   return { state, dismiss, retry };
+}
+
+/**
+ * Lit l'occupation réelle, complétée par un Tour texte local.
+ *
+ * `null` dit que la lecture a échoué : ni le lancement ni « Réessayer » ne
+ * doivent alors décider au hasard. Le lancement et le réessai partagent cette
+ * unique règle.
+ */
+async function readOccupied(busy: boolean): Promise<boolean | null> {
+  try {
+    return sessionOccupied(await fetchStatus()) || busy;
+  } catch {
+    return null;
+  }
 }
 
 /** Visibilité de la page, sans supposer `document` hors navigateur. */

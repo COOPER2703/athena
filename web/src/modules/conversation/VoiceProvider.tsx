@@ -14,6 +14,7 @@ import { connectVoice, type VoiceConnection } from "../../api/voice";
 import {
   acquireMicrophone,
   CaptureError,
+  MICROPHONE_TIMEOUT_MS,
   prepareCaptureContext,
   releaseCaptureContext,
   startCapture,
@@ -52,8 +53,14 @@ export interface VoiceConversation {
    * Démarre sans geste : vérifie la lecture, acquiert le micro et ouvre le
    * graphe de capture **avant** toute WebSocket. Un échec ne crée aucun Client
    * Console ni Session ; le repli gestuel garde la main.
+   *
+   * `signal` abandonne une préparation en cours — navigation hors de la
+   * Conversation, démontage — en libérant flux, capture et lecture.
    */
-  startAutomatically(baselineId: number): Promise<AutomaticVoiceStart>;
+  startAutomatically(
+    baselineId: number,
+    signal?: AbortSignal,
+  ): Promise<AutomaticVoiceStart>;
   /** La croix termine et rend la barre de saisie. */
   stop(): void;
   /** « Reprendre » après une coupure, avec le micro déjà ouvert. */
@@ -359,9 +366,78 @@ export function VoiceProvider({
     stopCapture,
   ]);
 
+  /**
+   * Étapes 1 et 2 du démarrage automatique : lecture puis capture.
+   *
+   * Rend une capture prête, ou `null` après avoir libéré flux, contexte et
+   * capture. La WebSocket n'est jamais touchée ici : un échec ne crée donc ni
+   * Client Console ni Session. La libération du lecteur reste à l'appelant,
+   * qui sait si la préparation a commencé.
+   */
+  const prepareAutomaticAudio = useCallback(
+    async (
+      generation: number,
+      signal: AbortSignal | undefined,
+      abandoned: () => boolean,
+    ): Promise<VoiceCapture | null> => {
+      const playbackReady = await player.prepare();
+      if (abandoned()) {
+        return null;
+      }
+      if (!playbackReady) {
+        return null;
+      }
+
+      const context = prepareCaptureContext();
+      let stream: MediaStream;
+      try {
+        stream = await acquireMicrophone(MICROPHONE_TIMEOUT_MS, signal);
+      } catch {
+        releaseCaptureContext(context);
+        return null;
+      }
+      if (abandoned()) {
+        stopTracks(stream);
+        releaseCaptureContext(context);
+        return null;
+      }
+
+      try {
+        const capture = await startCapture({
+          stream,
+          context,
+          onFrame: (pcm) => {
+            if (
+              generation !== generationRef.current ||
+              !socketReadyRef.current
+            ) {
+              return;
+            }
+            socketRef.current?.send(pcm);
+          },
+        });
+        if (abandoned()) {
+          capture.stop();
+          return null;
+        }
+        return capture;
+      } catch {
+        // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
+        return null;
+      }
+    },
+    [player],
+  );
+
   const startAutomatically = useCallback(
-    async (baselineId: number): Promise<AutomaticVoiceStart> => {
+    async (
+      baselineId: number,
+      signal?: AbortSignal,
+    ): Promise<AutomaticVoiceStart> => {
       if (!active || voiceBarVisible(stateRef.current.phase)) {
+        return { status: "blocked" };
+      }
+      if (signal?.aborted === true) {
         return { status: "blocked" };
       }
       if (typeof document !== "undefined" && document.visibilityState !== "visible") {
@@ -388,75 +464,49 @@ export function VoiceProvider({
       // Cette génération couvre la préparation **et** la WebSocket qui suivra :
       // une trame du micro n'est envoyée qu'après `ready`.
       const generation = generationRef.current;
+      // Le signal d'abandon et la génération disent la même chose : quitter la
+      // Conversation ou passer en arrière-plan doit faire échouer chaque étape.
+      const abandoned = () =>
+        signal?.aborted === true ||
+        !active ||
+        generation !== generationRef.current;
 
       // Passer en arrière-plan pendant la préparation abandonne le lancement :
-      // aucune ressource ne doit rester ouverte pour un onglet masqué. Le
-      // numéro de génération suffit à faire échouer chaque étape en cours.
+      // aucune ressource ne doit rester ouverte pour un onglet masqué.
       const abandonWhenHidden = () => {
         if (document.visibilityState === "hidden") {
           generationRef.current += 1;
         }
       };
       document.addEventListener("visibilitychange", abandonWhenHidden);
+      let playbackPrepared = false;
+      let started = false;
       try {
-        // 1. La lecture doit réellement pouvoir tourner, sans geste.
-        const playbackReady = await player.prepare();
-        if (!active || generation !== generationRef.current) {
+        playbackPrepared = true;
+        const capture = await prepareAutomaticAudio(
+          generation,
+          signal,
+          abandoned,
+        );
+        if (capture === null || abandoned()) {
+          capture?.stop();
           return { status: "blocked" };
         }
-        if (!playbackReady) {
-          return { status: "blocked" };
-        }
+        captureRef.current = capture;
 
-        // 2. Le micro est acquis et le graphe de capture ouvert avant tout
-        //    socket : un refus ici ne crée ni Client Console ni Session.
-        const context = prepareCaptureContext();
-        let stream: MediaStream;
-        try {
-          stream = await acquireMicrophone();
-        } catch {
-          releaseCaptureContext(context);
-          return { status: "blocked" };
-        }
-        if (!active || generation !== generationRef.current) {
-          for (const track of stream.getTracks()) {
-            track.stop();
-          }
-          releaseCaptureContext(context);
-          return { status: "blocked" };
-        }
-
-        try {
-          const capture = await startCapture({
-            stream,
-            context,
-            onFrame: (pcm) => {
-              if (
-                generation !== generationRef.current ||
-                !socketReadyRef.current
-              ) {
-                return;
-              }
-              socketRef.current?.send(pcm);
-            },
-          });
-          if (!active || generation !== generationRef.current) {
-            capture.stop();
-            return { status: "blocked" };
-          }
-          captureRef.current = capture;
-        } catch {
-          // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
-          return { status: "blocked" };
-        }
-
-        // 3. Lecture et micro sont prêts : seule la WebSocket reste à ouvrir.
+        // Lecture et micro sont prêts : seule la WebSocket reste à ouvrir.
         player.unlock();
         apply({ type: "start", baselineId });
         openSocket("start", generation);
+        started = true;
         return { status: "started" };
       } finally {
         document.removeEventListener("visibilitychange", abandonWhenHidden);
+        // Un abandon ne doit pas condamner la lecture : `release` ferme le
+        // contexte préparé, une reprise manuelle en recréera un.
+        if (playbackPrepared && !started) {
+          player.release();
+        }
       }
     },
     [
@@ -467,6 +517,7 @@ export function VoiceProvider({
       finish,
       openSocket,
       player,
+      prepareAutomaticAudio,
       releasePrepared,
       stopCapture,
     ],
@@ -637,6 +688,13 @@ export function useVoiceConversation(): VoiceConversation {
     );
   }
   return value;
+}
+
+/** Coupe un flux pas encore confié à une capture, sans supposer ses pistes. */
+function stopTracks(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
+    track.stop();
+  }
 }
 
 /**

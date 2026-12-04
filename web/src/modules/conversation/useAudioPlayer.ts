@@ -8,8 +8,10 @@ export type AudioPlayer = AudioPlayback;
 /**
  * Joue le PCM descendant du flux.
  *
- * Le module `playback` porte la logique et la préparation ; ce hook ne fait que
- * posséder l'instance et la libérer quand la Conversation disparaît.
+ * Le module `playback` porte la logique, la préparation et la libération ; ce
+ * hook ne fait que **posséder la durée de vie** de l'instance et la détruire
+ * quand son propriétaire disparaît. Deux appelants le partagent : la
+ * Conversation (audio d'un Tour) et le fournisseur vocal (audio d'une Session).
  */
 export function useAudioPlayer(): AudioPlayer {
   const playbackRef = useRef<AudioPlayback | null>(null);

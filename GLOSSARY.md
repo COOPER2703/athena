@@ -186,7 +186,7 @@ préalable. Propre à une page et consommée une fois, elle ne devient une Sessi
 démarrage réussi : un repli gestuel ou un refus d'occupation n'en crée aucune. Quatrième
 déclencheur de **Session**, à côté du Wake word, du tap et de l'**Annonce proactive** ;
 distinct du **Tour** et sans credential propre.
-_Avoid_: session automatique, auto-démarrage vocal, écoute automatique
+_Avoid_: auto-démarrage vocal, écoute automatique
 
 ### Matrix
 

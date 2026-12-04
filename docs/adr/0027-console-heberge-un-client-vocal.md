@@ -199,7 +199,9 @@ le Diagnostic ne montre aucun Client Console.
 
 Aucune vérification préalable ni demande de micro n'a lieu tant que la page est masquée. Si
 elle passe en arrière-plan pendant la préparation, les ressources sont libérées et le
-lancement est abandonné.
+lancement est abandonné. Quitter la Conversation pendant la préparation l'abandonne de la
+même façon : le flux micro et le contexte de lecture préparés sont libérés, et aucune
+WebSocket vocale ne s'ouvre hors écran.
 
 ### Connexion et Installation
 

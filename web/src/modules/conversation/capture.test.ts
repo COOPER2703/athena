@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { acquireMicrophone, startCapture } from "./capture";
+import {
+  acquireMicrophone,
+  MICROPHONE_TIMEOUT_MS,
+  startCapture,
+} from "./capture";
 
 /** Piste micro factice : `stop` est la seule observation qui compte. */
 class FakeTrack {
@@ -97,6 +101,41 @@ describe("startCapture", () => {
     expect(context.close).toHaveBeenCalledTimes(1);
   });
 
+  it("attend la permission manuelle sans borne de temps", async () => {
+    vi.useFakeTimers();
+    let resolveMicrophone: ((stream: FakeStream) => void) | null = null;
+    getUserMedia.mockImplementationOnce(
+      () =>
+        new Promise<FakeStream>((resolve) => {
+          resolveMicrophone = resolve;
+        }),
+    );
+
+    const pending = startCapture({ onFrame: vi.fn() });
+    let settled = false;
+    void pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+
+    // Bien au-delà du délai de l'essai automatique : le geste manuel attend
+    // toujours la réponse de l'utilisateur à la permission.
+    await vi.advanceTimersByTimeAsync(MICROPHONE_TIMEOUT_MS + 1_000);
+    expect(settled).toBe(false);
+
+    if (resolveMicrophone !== null) {
+      (resolveMicrophone as (stream: FakeStream) => void)(new FakeStream());
+    }
+    const capture = await pending;
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    capture.stop();
+    vi.useRealTimers();
+  });
+
   it("libère le flux et le contexte fournis quand la préparation échoue", async () => {
     const stream = new FakeStream();
     const context = new FakeAudioContext();
@@ -124,6 +163,32 @@ describe("acquireMicrophone", () => {
     await expect(acquireMicrophone()).rejects.toMatchObject({
       code: "microphone_denied",
     });
+  });
+
+  it("abandonne sur annulation et coupe un flux qui arrive ensuite", async () => {
+    let resolveLate: ((stream: FakeStream) => void) | null = null;
+    const late = new FakeStream();
+    getUserMedia.mockImplementationOnce(
+      () =>
+        new Promise<FakeStream>((resolve) => {
+          resolveLate = resolve;
+        }),
+    );
+    const controller = new AbortController();
+
+    const pending = acquireMicrophone(10_000, controller.signal);
+    const expectation = expect(pending).rejects.toMatchObject({
+      code: "microphone_unavailable",
+    });
+    controller.abort();
+    await expectation;
+
+    if (resolveLate !== null) {
+      (resolveLate as (stream: FakeStream) => void)(late);
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(late.tracks[0]?.stop).toHaveBeenCalledTimes(1);
   });
 
   it("borne l'attente et coupe un flux qui arrive après le délai", async () => {
