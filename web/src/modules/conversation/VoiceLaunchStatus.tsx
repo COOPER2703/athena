@@ -1,21 +1,26 @@
 import { Button } from "../../shared/ui/Button";
 import { Notice } from "../../shared/ui/Notice";
+import { VoiceLaunchFallback } from "./VoiceLaunchFallback";
 import type { VoiceLaunchState } from "./useVoiceLaunch";
 
 /**
- * Placeholder local du Lancement vocal.
+ * Rendu du Lancement vocal.
  *
- * Ce rendu minimal dit la vérité sans promettre de Session : préparation en
- * cours, échec sans Client Console, ou Athena occupée. Les écrans pleins de
- * repli (#229) et d'occupation (#230) le remplaceront ; les phases et le
- * `dismiss` restent les mêmes.
+ * La préparation et l'occupation restent des bandeaux ; l'échec corrigeable
+ * par un geste ouvre l'écran plein « Touchez pour parler » (#229), et
+ * l'occupation garde son rendu en attendant son écran dédié (#230). Un
+ * navigateur incapable de voix ne passe jamais par le repli : le refus existant
+ * du fournisseur reste seul à l'écran.
  */
 export function VoiceLaunchStatus({
   state,
   onDismiss,
+  onSpeak,
 }: {
   state: VoiceLaunchState;
   onDismiss: () => void;
+  /** Démarrage manuel ordinaire, geste à l'appui. */
+  onSpeak: () => void;
 }) {
   switch (state.phase) {
     case "preparing":
@@ -25,18 +30,17 @@ export function VoiceLaunchStatus({
         </Notice>
       );
     case "fallback":
+      // Navigateur sans voix ou contexte non sûr : un tap ne peut pas
+      // corriger la cause, donc l'avertissement de refus existant s'applique.
+      if (state.failure === "unsupported") {
+        return null;
+      }
       return (
-        <Notice tone="warning" title="Lancement vocal">
-          <p role="status">
-            La conversation vocale n'a pas pu démarrer automatiquement. La
-            Conversation en texte reste disponible.
-          </p>
-          <div className="mt-3">
-            <Button variant="ghost" size="sm" onClick={onDismiss}>
-              Fermer
-            </Button>
-          </div>
-        </Notice>
+        <VoiceLaunchFallback
+          failure={state.failure}
+          onSpeak={onSpeak}
+          onDismiss={onDismiss}
+        />
       );
     case "busy":
       return (
