@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, type KeyboardEvent } from "react";
+import { useId } from "react";
 
 import { MicrophoneIcon } from "../../shared/icons";
 import { Button } from "../../shared/ui/Button";
+import { useLaunchDialog } from "./useLaunchDialog";
 import type { VoiceLaunchFailure } from "./useVoiceLaunch";
 
 /**
@@ -28,29 +29,7 @@ export function VoiceLaunchFallback({
 }) {
   const titleId = useId();
   const descriptionId = useId();
-  const panelRef = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    const previous =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    focusPrimary(panelRef.current);
-    return () => {
-      previous?.focus();
-    };
-  }, []);
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onDismiss();
-      return;
-    }
-    if (event.key === "Tab") {
-      trapFocus(event, panelRef.current);
-    }
-  };
+  const { panelRef, onKeyDown } = useLaunchDialog(onDismiss);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-canvas/95 p-5 backdrop-blur-sm">
@@ -60,7 +39,7 @@ export function VoiceLaunchFallback({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
-        onKeyDown={handleKeyDown}
+        onKeyDown={onKeyDown}
         className="w-full max-w-md rounded-md border border-border bg-surface p-6 shadow-2xl sm:p-8"
       >
         <p className="font-mono text-xs uppercase tracking-[0.18em] text-accent">
@@ -112,48 +91,5 @@ function explanation(failure: VoiceLaunchFailure | null): string {
       return "La page a été mise en arrière-plan pendant la préparation. Touchez « Parler » pour démarrer la conversation vocale au premier plan.";
     default:
       return "Le navigateur n'a pas laissé Athena ouvrir le micro toute seule. Touchez « Parler » pour autoriser le micro et démarrer la conversation vocale.";
-  }
-}
-
-/** Le premier contrôle du dialogue reçoit le focus à l'ouverture. */
-function focusPrimary(panel: HTMLElement | null): void {
-  panel
-    ?.querySelector<HTMLButtonElement>("[data-voice-launch-primary]")
-    ?.focus();
-}
-
-/**
- * Garde le focus dans le dialogue : Tab et Maj+Tab bouclent entre ses
- * contrôles au lieu de rejoindre la page laissée derrière.
- */
-function trapFocus(
-  event: KeyboardEvent<HTMLElement>,
-  panel: HTMLElement | null,
-): void {
-  if (panel === null) {
-    return;
-  }
-  const focusable = Array.from(
-    panel.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    ),
-  ).filter((element) => element.offsetParent !== null);
-  if (focusable.length === 0) {
-    return;
-  }
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  if (first === undefined || last === undefined) {
-    return;
-  }
-  const active = document.activeElement;
-  if (event.shiftKey && (active === first || active === panel)) {
-    event.preventDefault();
-    last.focus();
-    return;
-  }
-  if (!event.shiftKey && active === last) {
-    event.preventDefault();
-    first.focus();
   }
 }

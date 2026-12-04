@@ -54,12 +54,22 @@ export interface VoiceLaunchOptions {
   /** Un Tour texte local est en cours : la voix ne doit pas le chevaucher. */
   busy: boolean;
   startAutomatically: (baselineId: number) => Promise<AutomaticVoiceStart>;
+  /** Démarrage gestuel ordinaire, emprunté par « Réessayer » si Athena est libre. */
+  startManually: () => void;
 }
 
 export interface VoiceLaunchController {
   state: VoiceLaunchState;
-  /** Ferme le placeholder local ; les écrans dédiés viendront plus tard. */
+  /** Ferme l'écran plein ; la Conversation en texte reprend la main. */
   dismiss: () => void;
+  /**
+   * Depuis l'écran d'occupation : relit l'occupation réelle. Si Athena est
+   * libre, efface l'écran et démarre le flux gestuel (jamais le préalable
+   * automatique, qui vient d'être refusé par l'occupation). Sinon, ne fait
+   * rien : l'écran reste en place et la Session d'un autre Client n'est
+   * jamais préemptée.
+   */
+  retry: () => void;
 }
 
 /**
@@ -79,6 +89,7 @@ export function useVoiceLaunch({
   entries,
   busy,
   startAutomatically,
+  startManually,
 }: VoiceLaunchOptions): VoiceLaunchController {
   const location = useLocation();
   const navigate = useNavigate();
@@ -86,6 +97,7 @@ export function useVoiceLaunch({
   const [state, setState] = useState<VoiceLaunchState>(IDLE_VOICE_LAUNCH);
   const [visible, setVisible] = useState(pageVisible);
   const launchedRef = useRef(false);
+  const retryingRef = useRef(false);
 
   const busyRef = useRef(busy);
   busyRef.current = busy;
@@ -196,7 +208,32 @@ export function useVoiceLaunch({
     );
   }, []);
 
-  return { state, dismiss };
+  const retry = useCallback(() => {
+    if (state.phase !== "busy" || retryingRef.current) {
+      return;
+    }
+    retryingRef.current = true;
+    void (async () => {
+      try {
+        let occupied: boolean;
+        try {
+          occupied = sessionOccupied(await fetchStatus()) || busyRef.current;
+        } catch {
+          // Occupation illisible : l'écran reste, rien n'est lancé au hasard.
+          return;
+        }
+        if (occupied) {
+          return;
+        }
+        setState(IDLE_VOICE_LAUNCH);
+        startManually();
+      } finally {
+        retryingRef.current = false;
+      }
+    })();
+  }, [startManually, state.phase]);
+
+  return { state, dismiss, retry };
 }
 
 /** Visibilité de la page, sans supposer `document` hors navigateur. */

@@ -17,6 +17,9 @@ declare global {
       statuses: string[];
       liveLines: string[];
     };
+    __athenaMicProbe?: {
+      calls: number;
+    };
   }
 }
 
@@ -88,6 +91,36 @@ export async function voiceProbe(
   return page.evaluate(() => {
     return window.__athenaVoiceProbe ?? { statuses: [], liveLines: [] };
   });
+}
+
+/**
+ * Compte les appels réels à `getUserMedia`, sans refuser ni modifier le flux.
+ *
+ * L'écran d'occupation promet qu'aucun micro n'est demandé : la preuve est le
+ * compteur, pas l'absence d'un bouton. Il est branché avant le chargement de
+ * la page pour couvrir la préparation préalable.
+ */
+export async function installMicrophoneProbe(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const probe = { calls: 0 };
+    Object.defineProperty(window, "__athenaMicProbe", {
+      value: probe,
+      configurable: true,
+    });
+    const media = navigator.mediaDevices;
+    if (media === undefined) {
+      return;
+    }
+    const original = media.getUserMedia.bind(media);
+    media.getUserMedia = (constraints?: MediaStreamConstraints) => {
+      probe.calls += 1;
+      return original(constraints);
+    };
+  });
+}
+
+export async function microphoneCalls(page: Page): Promise<number> {
+  return page.evaluate(() => window.__athenaMicProbe?.calls ?? 0);
 }
 
 export async function signIn(page: Page, server: E2EServer): Promise<void> {

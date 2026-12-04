@@ -185,13 +185,6 @@ export function ConversationZone() {
 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
-  const launch = useVoiceLaunch({
-    journalReady: thread.data !== undefined,
-    journalFailed: thread.isError,
-    entries,
-    busy: turn.streaming,
-    startAutomatically: voice.startAutomatically,
-  });
   const startVoice = useCallback(() => {
     // Repère du Journal : une parole antérieure identique ne doit pas
     // absorber les mots prononcés maintenant.
@@ -201,6 +194,14 @@ export function ConversationZone() {
     );
     voice.start(baseline);
   }, [voice]);
+  const launch = useVoiceLaunch({
+    journalReady: thread.data !== undefined,
+    journalFailed: thread.isError,
+    entries,
+    busy: turn.streaming,
+    startAutomatically: voice.startAutomatically,
+    startManually: startVoice,
+  });
 
   // Le tap du repli est un geste ordinaire : il ferme l'écran et emprunte le
   // démarrage manuel, jamais le chemin automatique qui vient d'échouer.
@@ -265,6 +266,7 @@ export function ConversationZone() {
           state={launch.state}
           onDismiss={launch.dismiss}
           onSpeak={startVoiceFromFallback}
+          onRetry={launch.retry}
         />
 
         {voiceSession ? (
