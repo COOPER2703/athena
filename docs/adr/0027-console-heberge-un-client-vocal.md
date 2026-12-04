@@ -133,3 +133,77 @@ qu'une conversation vocale a besoin d'une Session — et donc d'un Client.
   identité distincte.
 - Aucun appel de Tool client n'existe encore côté transport : le Client Console n'en reçoit
   pas, et cette décision n'en crée pas.
+
+## Amendement : démarrage automatique depuis un lien
+
+Un lien peut exprimer l'intention d'ouvrir une conversation vocale sans tap préalable :
+`/conversation?voice=1`. Sur iPhone, le raccourci ouvre
+`webapp://athena/conversation?voice=1` ; l'équivalent HTTPS
+`https://<hôte>/conversation?voice=1` sert au bureau et aux tests. Le mode d'emploi vit dans
+`docs/raccourci-vocal-iphone.md`.
+
+### Une intention, pas un credential
+
+Le paramètre est page-scoped et sans rapport avec le réglage « voix » des Réglages. Il
+n'exprime qu'une intention : le **Ticket Console**, la permission du navigateur et la
+vérification préalable gardent seuls l'autorité. Aucun Jeton, aucun endpoint et aucun drapeau
+serveur ne sont ajoutés ; n'importe quel lien peut demander le lancement, mais pas obtenir une
+Session sans ces conditions.
+
+`voice=1` est lu une fois puis retiré de l'URL par un remplacement d'historique, en
+préservant les autres paramètres et l'ancre. La valeur reste statique : relancer le raccourci
+réajoute le paramètre et produit une nouvelle intention ; un rechargement ou un retour
+arrière ne relance rien. La redirection de `/` vers `/conversation` ne conserve pas la query,
+donc le lien doit viser `/conversation?voice=1`.
+
+### Contrainte iOS et promesse tenue
+
+iOS WebKit exige souvent un geste utilisateur pour `getUserMedia` comme pour démarrer
+l'audio. Même permission micro accordée, un démarrage automatique peut être refusé ou rester
+muet : il n'est **jamais garanti**. L'interface ne prétend pas qu'une Session a démarré avant
+la trame `ready`, et aucun Client Console n'est créé tant que la préparation n'a pas abouti.
+
+### Vérification préalable et règle audio
+
+Après le premier chargement du Journal — dont l'identifiant maximal fixe le repère de départ,
+comme au démarrage manuel — le lancement relit l'occupation réelle, puis vérifie que le
+contexte de lecture peut réellement tourner et acquiert le micro avec une attente bornée
+(10 s) avant d'ouvrir la WebSocket vocale. Un échec libère le flux et les contextes sans
+toucher au serveur : ni Client Console, ni Session, ni Tour. Une erreur de Journal mène au
+repli plutôt qu'à un repère hasardeux.
+
+L'acquisition du micro est donc anticipée pour l'essai automatique, mais **aucune trame audio
+n'est envoyée avant `ready`** : la règle « le micro n'émet qu'après `ready` » reste vraie pour
+le transport. Le démarrage manuel garde le geste comme déblocage de la lecture et de la
+capture.
+
+### Repli gestuel
+
+Si la préparation échoue pour une cause qu'un geste peut corriger — micro refusé ou
+indisponible, lecture suspendue, page passée en arrière-plan, Journal illisible —, un écran
+plein « Touchez pour parler » l'explique et propose un grand bouton « Parler ». Le tap emprunte
+le démarrage gestuel ordinaire, jamais le chemin automatique qui vient d'échouer ; « Continuer
+en texte » ou Échap referme l'écran. Un navigateur sans voix ou un contexte non sécurisé ne
+passe pas par ce repli : l'avertissement de refus existant s'affiche, car un tap ne peut pas
+corriger la cause.
+
+### Occupation et non-préemption
+
+Avant toute demande de micro, le lancement relit l'occupation : si un autre Client tient une
+Session ou si un Tour texte répond, un écran plein « Athena est occupée » s'affiche, sans
+micro ni WebSocket. « Réessayer » relit l'occupation réelle et, si Athena est libre, emprunte
+le démarrage gestuel ; il ne préempte jamais. La Session d'un autre Client reste intacte et
+le Diagnostic ne montre aucun Client Console.
+
+### Visibilité et arrière-plan
+
+Aucune vérification préalable ni demande de micro n'a lieu tant que la page est masquée. Si
+elle passe en arrière-plan pendant la préparation, les ressources sont libérées et le
+lancement est abandonné.
+
+### Connexion et Installation
+
+L'intention survit à l'écran de connexion par le `from` existant, qui conserve le chemin et
+la query : après connexion, elle est consommée une fois et produit le démarrage ou le repli.
+Pendant l'Installation, le lien est ignoré : la Conversation reste l'écran désactivé existant,
+aucun micro n'est demandé et aucune intention ne reste en attente.

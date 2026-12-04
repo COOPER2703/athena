@@ -21,9 +21,9 @@ _Avoid_: Core, kernel, moteur, backend
 
 **Session**:
 Conversation active et visible par le Client : l'utilisateur et Athena échangent de
-l'audio. Commence par un Wake word, un tap ou une Annonce proactive ; se termine par un
-signal de fin, un timeout, ou un appel du Tool du noyau `end_session`, qui la ferme
-immédiatement. La gestion des Sessions est une responsabilité du noyau.
+l'audio. Commence par un Wake word, un tap, une Annonce proactive ou un Lancement vocal ; se
+termine par un signal de fin, un timeout, ou un appel du Tool du noyau `end_session`, qui la
+ferme immédiatement. La gestion des Sessions est une responsabilité du noyau.
 _Avoid_: Conversation, call, chat
 
 **Connexion Live**:
@@ -179,6 +179,14 @@ _Avoid_: session proactive, session auto, session serveur, session système
 La prise de parole non sollicitée d'Athena qui ouvre une Session automatique. Le Client la
 reconnaît comme telle et peut se manifester autrement que pour une Session demandée.
 _Avoid_: notification, alerte, interpellation
+
+**Lancement vocal**:
+L'intention, portée par un lien vers la Console, d'ouvrir une conversation vocale sans tap
+préalable. Propre à une page et consommée une fois, elle ne devient une Session qu'après un
+démarrage réussi : un repli gestuel ou un refus d'occupation n'en crée aucune. Quatrième
+déclencheur de **Session**, à côté du Wake word, du tap et de l'**Annonce proactive** ;
+distinct du **Tour** et sans credential propre.
+_Avoid_: session automatique, auto-démarrage vocal, écoute automatique
 
 ### Matrix
 
