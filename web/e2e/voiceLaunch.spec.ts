@@ -7,6 +7,7 @@ import {
   installMicrophoneProbe,
   installVoiceProbe,
   microphoneCalls,
+  microphoneStops,
   signIn,
   traceReport,
   voiceProbe,
@@ -43,6 +44,21 @@ async function refuseFirstMicrophone(page: Page): Promise<void> {
       return original(constraints);
     };
   });
+}
+
+/** Retarde la réponse du faux micro pour laisser le temps de quitter la zone. */
+async function delayMicrophone(page: Page, delayMs: number): Promise<void> {
+  await page.addInitScript((delay) => {
+    const media = navigator.mediaDevices;
+    if (media === undefined) {
+      return;
+    }
+    const original = media.getUserMedia.bind(media);
+    media.getUserMedia = async (constraints?: MediaStreamConstraints) => {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return original(constraints);
+    };
+  }, delayMs);
 }
 
 test("voice=1 démarre sans clic, nettoie l'URL et ne rejoue pas au rechargement", async ({
@@ -347,4 +363,115 @@ test("un Tour texte en cours bloque le lancement, puis Réessayer démarre la vo
     `un réessai après le Tour doit ouvrir une WebSocket vocale.\n${traceReport(voiceTrace)}`,
   ).toBe(1);
   expect(await microphoneCalls(other)).toBeGreaterThan(0);
+});
+
+test("quitter la Conversation pendant la préparation n'ouvre rien et libère le micro", async ({
+  page,
+  server,
+}) => {
+  // Le micro répond tard : la navigation arrive pendant l'acquisition, comme
+  // un utilisateur qui repart avant que le navigateur n'ait rendu le flux.
+  await delayMicrophone(page, 1_500);
+  await installMicrophoneProbe(page);
+  const voiceTrace = watchVoice(page);
+  await signIn(page, server);
+
+  await page.goto(`${server.url}/conversation?voice=1`);
+  await expect
+    .poll(async () => microphoneCalls(page), {
+      message: "la préparation doit avoir demandé le micro avant la navigation",
+    })
+    .toBeGreaterThan(0);
+
+  await page.getByRole("link", { name: "Réglages" }).click();
+  await expect(page).toHaveURL(/\/settings$/);
+
+  // Le flux retardé finit par arriver : l'abandon doit couper ses pistes sans
+  // jamais ouvrir de WebSocket vocale hors écran.
+  await expect
+    .poll(async () => microphoneStops(page), {
+      message: "quitter la Conversation doit libérer le micro",
+      timeout: 5_000,
+    })
+    .toBeGreaterThan(0);
+  await page.waitForTimeout(500);
+  expect(
+    voiceTrace.sockets.length,
+    `une préparation abandonnée ne doit ouvrir aucune WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+});
+
+test("un Journal illisible ne démarre qu'après une relecture réussie", async ({
+  page,
+  server,
+}) => {
+  await installMicrophoneProbe(page);
+  const voiceTrace = watchVoice(page);
+  await signIn(page, server);
+
+  // Le Journal reste en panne jusqu'à ce que le test l'autorise : le lancement
+  // ne doit ni partir avec un repère 0 ni demander le micro avant une vraie
+  // relecture réussie.
+  let allowThread = false;
+  let threadReads = 0;
+  await page.route("**/api/thread*", async (route) => {
+    threadReads += 1;
+    if (!allowThread) {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "journal indisponible" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.goto(`${server.url}/conversation?voice=1`);
+
+  const fallback = page.getByRole("dialog", { name: "Touchez pour parler" });
+  await expect(
+    fallback,
+    "un Journal illisible doit ouvrir le repli sans repère hasardeux",
+  ).toBeVisible({ timeout: 15_000 });
+  expect(
+    voiceTrace.sockets.length,
+    `un Journal illisible ne doit ouvrir aucune WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+  expect(
+    await microphoneCalls(page),
+    "un Journal illisible ne doit pas demander le micro",
+  ).toBe(0);
+
+  const readsBeforeRetry = threadReads;
+  // Tentative du repli alors que le Journal est encore en panne : elle relit
+  // (avec ses propres réessais), échoue, et laisse l'écran en place sans
+  // démarrer.
+  await fallback.getByRole("button", { name: "Parler" }).click();
+  await expect
+    .poll(async () => threadReads, {
+      message: "« Parler » doit relire le Journal avant de démarrer",
+      timeout: 10_000,
+    })
+    .toBeGreaterThanOrEqual(readsBeforeRetry + 3);
+  await page.waitForTimeout(300);
+  await expect(fallback).toBeVisible();
+  expect(
+    voiceTrace.sockets.length,
+    `une relecture ratée ne doit pas démarrer la voix.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+  expect(await microphoneCalls(page)).toBe(0);
+
+  // Relecture réussie : le lancement manuel part avec un vrai repère.
+  allowThread = true;
+  await fallback.getByRole("button", { name: "Parler" }).click();
+  await expect(fallback).toHaveCount(0);
+  const voiceBar = page.getByRole("region", {
+    name: "Conversation vocale",
+  });
+  await expectVoiceReady(voiceBar, voiceTrace);
+  expect(
+    voiceTrace.sockets.length,
+    `après une relecture réussie, la voix doit démarrer une fois.\n${traceReport(voiceTrace)}`,
+  ).toBe(1);
 });

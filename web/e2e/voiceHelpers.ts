@@ -19,6 +19,7 @@ declare global {
     };
     __athenaMicProbe?: {
       calls: number;
+      stopped: number;
     };
   }
 }
@@ -102,7 +103,7 @@ export async function voiceProbe(
  */
 export async function installMicrophoneProbe(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    const probe = { calls: 0 };
+    const probe = { calls: 0, stopped: 0 };
     Object.defineProperty(window, "__athenaMicProbe", {
       value: probe,
       configurable: true,
@@ -112,15 +113,29 @@ export async function installMicrophoneProbe(page: Page): Promise<void> {
       return;
     }
     const original = media.getUserMedia.bind(media);
-    media.getUserMedia = (constraints?: MediaStreamConstraints) => {
+    media.getUserMedia = async (constraints?: MediaStreamConstraints) => {
       probe.calls += 1;
-      return original(constraints);
+      const stream = await original(constraints);
+      // Compte les pistes réellement coupées : un abandon doit rendre le micro.
+      for (const track of stream.getTracks()) {
+        const stop = track.stop.bind(track);
+        track.stop = () => {
+          probe.stopped += 1;
+          stop();
+        };
+      }
+      return stream;
     };
   });
 }
 
 export async function microphoneCalls(page: Page): Promise<number> {
   return page.evaluate(() => window.__athenaMicProbe?.calls ?? 0);
+}
+
+/** Pistes micro réellement coupées, pour prouver qu'un abandon libère le flux. */
+export async function microphoneStops(page: Page): Promise<number> {
+  return page.evaluate(() => window.__athenaMicProbe?.stopped ?? 0);
 }
 
 export async function signIn(page: Page, server: E2EServer): Promise<void> {

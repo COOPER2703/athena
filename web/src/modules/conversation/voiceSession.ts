@@ -13,20 +13,41 @@
  * l'acceptation de la WebSocket, d'où l'exigence d'un `session_id` visible.
  */
 
-export function voiceSessionActive(status: unknown): boolean {
+/** L'état du noyau au Repos, seul moment où un Lancement vocal peut partir. */
+const IDLE_SESSION_STATE = "Idle";
+
+/** Vue typée et minimale d'un instantané de Session, sans cast répété. */
+interface SessionSnapshot {
+  state?: unknown;
+  session_id?: unknown;
+  console?: unknown;
+}
+
+function sessionSnapshot(status: unknown): SessionSnapshot | null {
   if (typeof status !== "object" || status === null) {
-    return false;
+    return null;
   }
   const session = (status as { session?: unknown }).session;
   if (typeof session !== "object" || session === null) {
+    return null;
+  }
+  return session as SessionSnapshot;
+}
+
+function isIdle(snapshot: SessionSnapshot): boolean {
+  return snapshot.state === IDLE_SESSION_STATE;
+}
+
+export function voiceSessionActive(status: unknown): boolean {
+  const session = sessionSnapshot(status);
+  if (session === null) {
     return false;
   }
-  const sessionId = (session as { session_id?: unknown }).session_id;
+  const sessionId = session.session_id;
   if (typeof sessionId !== "string" || sessionId === "") {
     return false;
   }
-  const console = (session as { console?: unknown }).console;
-  return console !== true;
+  return session.console !== true;
 }
 
 /**
@@ -39,14 +60,10 @@ export function voiceSessionActive(status: unknown): boolean {
  * pendant une Session vocale et doit ignorer le Tour local (ADR-0024).
  */
 export function sessionOccupied(status: unknown): boolean {
-  if (typeof status !== "object" || status === null) {
+  const session = sessionSnapshot(status);
+  if (session === null) {
     return false;
   }
-  const session = (status as { session?: unknown }).session;
-  if (typeof session !== "object" || session === null) {
-    return false;
-  }
-  const state = (session as { state?: unknown }).state;
-  return typeof state === "string" && state !== "" && state !== "Idle";
+  const state = session.state;
+  return typeof state === "string" && state !== "" && !isIdle(session);
 }
-

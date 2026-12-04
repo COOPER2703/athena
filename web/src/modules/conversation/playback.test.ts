@@ -80,6 +80,25 @@ describe("createAudioPlayback", () => {
     expect(context.createBufferSource).toHaveBeenCalledTimes(1);
   });
 
+  it("libère le contexte préparé sans condamner une reprise manuelle", async () => {
+    const first = new FakeAudioContext();
+    const second = new FakeAudioContext();
+    const contexts = [first, second];
+    const playback = createAudioPlayback({
+      createContext: () =>
+        (contexts.shift() ?? second) as unknown as AudioContext,
+    });
+
+    await expect(playback.prepare()).resolves.toBe(true);
+    playback.release();
+    expect(first.close).toHaveBeenCalledTimes(1);
+
+    // Une préparation ultérieure recrée un contexte : le lecteur survit.
+    await expect(playback.prepare()).resolves.toBe(true);
+    expect(contexts).toHaveLength(0);
+    expect(second.close).not.toHaveBeenCalled();
+  });
+
   it("libère les sources et ferme le contexte au démontage", async () => {
     const context = new FakeAudioContext();
     const playback = playbackWith(context);

@@ -6,13 +6,12 @@ import type { VoiceLaunchState } from "./useVoiceLaunch";
 /**
  * Rendu du Lancement vocal.
  *
- * La préparation et l'occupation restent des bandeaux ; l'échec corrigeable
- * par un geste ouvre l'écran plein « Touchez pour parler » (#229), et
- * l'occupation garde son rendu en attendant son écran dédié (#230). Un
- * navigateur incapable de voix ne passe jamais par le repli : le refus existant
- * du fournisseur reste seul à l'écran.
+ * La préparation reste un bandeau ; l'échec corrigeable par un geste ouvre
+ * l'écran plein « Touchez pour parler », et l'occupation « Athena est
+ * occupée ». Un navigateur incapable de voix ne passe jamais par le repli : le
+ * refus existant du fournisseur reste seul à l'écran.
  */
-export function VoiceLaunchStatus({
+export function VoiceLaunchOverlay({
   state,
   onDismiss,
   onSpeak,

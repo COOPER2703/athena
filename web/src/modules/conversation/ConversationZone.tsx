@@ -24,7 +24,8 @@ import { useMuted } from "./useMuted";
 import { useTurn } from "./useTurn";
 import { useVoiceConversation } from "./VoiceProvider";
 import { VoiceBar } from "./VoiceBar";
-import { VoiceLaunchStatus } from "./VoiceLaunchStatus";
+import { VoiceLaunchOverlay } from "./VoiceLaunchOverlay";
+import { journalBaseline } from "./voiceLaunch";
 import { useVoiceLaunch } from "./useVoiceLaunch";
 import {
   voiceBarVisible,
@@ -188,11 +189,7 @@ export function ConversationZone() {
   const startVoice = useCallback(() => {
     // Repère du Journal : une parole antérieure identique ne doit pas
     // absorber les mots prononcés maintenant.
-    const baseline = entriesRef.current.reduce(
-      (max, entry) => Math.max(max, entry.id),
-      0,
-    );
-    voice.start(baseline);
+    voice.start(journalBaseline(entriesRef.current));
   }, [voice]);
   const launch = useVoiceLaunch({
     journalReady: thread.data !== undefined,
@@ -204,11 +201,23 @@ export function ConversationZone() {
   });
 
   // Le tap du repli est un geste ordinaire : il ferme l'écran et emprunte le
-  // démarrage manuel, jamais le chemin automatique qui vient d'échouer.
-  const startVoiceFromFallback = useCallback(() => {
+  // démarrage manuel, jamais le chemin automatique qui vient d'échouer. Après
+  // un échec de Journal, il relit d'abord le fil : démarrer avec un repère 0
+  // ferait passer d'anciennes paroles pour des mots en direct.
+  const startVoiceFromFallback = useCallback(async () => {
+    let baseline: number;
+    if (launch.state.failure === "journal") {
+      const result = await thread.refetch();
+      if (result.isError) {
+        return;
+      }
+      baseline = journalBaseline(flattenThread(result.data?.pages));
+    } else {
+      baseline = journalBaseline(entriesRef.current);
+    }
     launch.dismiss();
-    startVoice();
-  }, [launch.dismiss, startVoice]);
+    voice.start(baseline);
+  }, [launch, thread, voice]);
 
   // Une parole vivante n'a de sens que pendant la conversation : à la fin, le
   // Journal relu les reprend toutes et le fil ne montre que la vérité
@@ -262,7 +271,7 @@ export function ConversationZone() {
   return (
     <div className="flex flex-col gap-5 px-5 py-6 sm:px-8 lg:h-full lg:min-h-0 lg:px-10 lg:py-8">
       <div className="flex flex-col gap-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
-        <VoiceLaunchStatus
+        <VoiceLaunchOverlay
           state={launch.state}
           onDismiss={launch.dismiss}
           onSpeak={startVoiceFromFallback}

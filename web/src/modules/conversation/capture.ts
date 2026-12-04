@@ -72,15 +72,13 @@ const MICROPHONE_CONSTRAINTS: MediaStreamConstraints = {
 };
 
 /**
- * Acquiert le micro **avant** l'ouverture de la WebSocket vocale.
+ * Demande le micro sans borne, pour le geste manuel.
  *
- * L'attente est bornée : un navigateur qui ne répond jamais ne doit pas laisser
- * le Lancement vocal en préparation éternelle. Un flux qui arrive après le
- * délai est coupé aussitôt, pour ne pas laisser une piste ouverte.
+ * Le navigateur peut afficher sa demande de permission aussi longtemps que
+ * l'utilisateur hésite : un démarrage manuel attend cette réponse, comme avant
+ * le Lancement vocal. Seul l'essai automatique borne l'attente.
  */
-export async function acquireMicrophone(
-  timeoutMs: number = MICROPHONE_TIMEOUT_MS,
-): Promise<MediaStream> {
+async function requestMicrophone(): Promise<MediaStream> {
   if (
     typeof navigator === "undefined" ||
     navigator.mediaDevices === undefined ||
@@ -88,14 +86,37 @@ export async function acquireMicrophone(
   ) {
     throw new CaptureError("voice_unsupported");
   }
+  try {
+    return await navigator.mediaDevices.getUserMedia(MICROPHONE_CONSTRAINTS);
+  } catch (reason) {
+    throw new CaptureError(getUserMediaFailure(reason));
+  }
+}
 
-  let timedOut = false;
+/**
+ * Acquiert le micro **avant** l'ouverture de la WebSocket vocale.
+ *
+ * L'attente est bornée : un navigateur qui ne répond jamais ne doit pas laisser
+ * le Lancement vocal en préparation éternelle. Un flux qui arrive après le
+ * délai ou une annulation est coupé aussitôt, pour ne pas laisser une piste
+ * ouverte.
+ */
+export async function acquireMicrophone(
+  timeoutMs: number = MICROPHONE_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<MediaStream> {
+  if (signal?.aborted === true) {
+    throw new CaptureError("microphone_unavailable");
+  }
+
+  let abandoned = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const request = navigator.mediaDevices.getUserMedia(MICROPHONE_CONSTRAINTS);
+  let onAbort: (() => void) | null = null;
+  const request = requestMicrophone();
   // Un flux rendu trop tard ne doit pas rester capté en arrière-plan.
   void request
     .then((stream) => {
-      if (timedOut) {
+      if (abandoned) {
         stopStream(stream);
       }
     })
@@ -106,9 +127,16 @@ export async function acquireMicrophone(
       request,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
-          timedOut = true;
+          abandoned = true;
           reject(new CaptureError("microphone_unavailable"));
         }, timeoutMs);
+        if (signal !== undefined) {
+          onAbort = () => {
+            abandoned = true;
+            reject(new CaptureError("microphone_unavailable"));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
       }),
     ]);
   } catch (reason) {
@@ -119,6 +147,9 @@ export async function acquireMicrophone(
   } finally {
     if (timer !== null) {
       clearTimeout(timer);
+    }
+    if (signal !== undefined && onAbort !== null) {
+      signal.removeEventListener("abort", onAbort);
     }
   }
 }
@@ -204,7 +235,8 @@ export async function startCapture(
     stream = providedStream;
   } else {
     try {
-      stream = await acquireMicrophone();
+      // Démarrage manuel : la permission peut rester ouverte sans limite.
+      stream = await requestMicrophone();
     } catch (reason) {
       releaseCaptureContext(provided);
       if (reason instanceof CaptureError) {

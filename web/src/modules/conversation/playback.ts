@@ -22,7 +22,13 @@ export interface AudioPlayback {
    * réellement tourner. Aucun audio n'est joué ni mis en file.
    */
   prepare(): Promise<boolean>;
-  /** Coupe le son et ferme le contexte ; idempotent. */
+  /**
+   * Coupe le son et ferme le contexte **sans** rendre le lecteur inutilisable :
+   * une préparation suivante recrée un contexte. Sert à abandonner un Lancement
+   * vocal sans condamner la lecture de la Conversation.
+   */
+  release(): void;
+  /** Coupe le son et ferme définitivement le lecteur ; idempotent. */
   dispose(): void;
 }
 
@@ -118,11 +124,7 @@ export function createAudioPlayback(
     nextStart = 0;
   };
 
-  const dispose = () => {
-    if (disposed) {
-      return;
-    }
-    disposed = true;
+  const release = () => {
     stop();
     const current = context;
     context = null;
@@ -131,7 +133,15 @@ export function createAudioPlayback(
     }
   };
 
-  return { push, stop, unlock, prepare, dispose };
+  const dispose = () => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    release();
+  };
+
+  return { push, stop, unlock, prepare, release, dispose };
 }
 
 /** Constructeur standard ou préfixé, sans jamais supposer sa présence. */
