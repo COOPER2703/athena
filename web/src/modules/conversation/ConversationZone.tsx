@@ -202,6 +202,13 @@ export function ConversationZone() {
     voice.start(baseline);
   }, [voice]);
 
+  // Le tap du repli est un geste ordinaire : il ferme l'écran et emprunte le
+  // démarrage manuel, jamais le chemin automatique qui vient d'échouer.
+  const startVoiceFromFallback = useCallback(() => {
+    launch.dismiss();
+    startVoice();
+  }, [launch.dismiss, startVoice]);
+
   // Une parole vivante n'a de sens que pendant la conversation : à la fin, le
   // Journal relu les reprend toutes et le fil ne montre que la vérité
   // persistée.
@@ -254,7 +261,11 @@ export function ConversationZone() {
   return (
     <div className="flex flex-col gap-5 px-5 py-6 sm:px-8 lg:h-full lg:min-h-0 lg:px-10 lg:py-8">
       <div className="flex flex-col gap-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
-        <VoiceLaunchStatus state={launch.state} onDismiss={launch.dismiss} />
+        <VoiceLaunchStatus
+          state={launch.state}
+          onDismiss={launch.dismiss}
+          onSpeak={startVoiceFromFallback}
+        />
 
         {voiceSession ? (
           <Notice tone="warning" title="Session vocale en cours">

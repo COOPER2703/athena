@@ -86,7 +86,65 @@ test("voice=1 démarre sans clic, nettoie l'URL et ne rejoue pas au rechargement
   await expect(page.getByLabel("Message")).toBeVisible();
 });
 
-test("un micro refusé ne crée ni WebSocket ni Client Console", async ({
+test("un micro refusé affiche le repli sans rien créer, puis le tap démarre la voix", async ({
+  page,
+  server,
+}) => {
+  await refuseFirstMicrophone(page);
+  await installVoiceProbe(page);
+  const voiceTrace = watchVoice(page);
+  await signIn(page, server);
+
+  await page.goto(`${server.url}/conversation?voice=1`);
+
+  const fallback = page.getByRole("dialog", { name: "Touchez pour parler" });
+  await expect(
+    fallback,
+    "une préparation bloquée par le navigateur doit proposer le repli gestuel",
+  ).toBeVisible();
+  await expect(
+    fallback.getByRole("status"),
+    "le repli doit dire qu'aucune conversation n'a démarré",
+  ).toContainText(/aucune conversation/i);
+  await expect(
+    fallback.getByRole("button", { name: "Parler" }),
+    "le geste principal doit recevoir le focus",
+  ).toBeFocused();
+  await expect(page).toHaveURL(`${server.url}/conversation`);
+  expect(
+    voiceTrace.sockets.length,
+    `une préparation échouée ne doit ouvrir aucune WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+
+  const status = (await (
+    await page.request.get(`${server.url}/api/status`)
+  ).json()) as {
+    session?: { state?: string; console?: unknown; session_id?: unknown };
+  };
+  expect(
+    status.session?.console ?? false,
+    "aucun Client Console ne doit exister après un échec de préparation",
+  ).toBe(false);
+  expect(
+    status.session?.state ?? "Idle",
+    "aucune Session ne doit exister avant le tap",
+  ).toBe("Idle");
+
+  // --- Le tap lance le flux vocal ordinaire ------------------------------
+  const voiceBar = page.getByRole("region", {
+    name: "Conversation vocale",
+  });
+  await fallback.getByRole("button", { name: "Parler" }).click();
+  await expect(fallback).toHaveCount(0);
+  await expectVoiceReady(voiceBar, voiceTrace);
+  expect(
+    voiceTrace.sockets.length,
+    `le tap doit ouvrir exactement une WebSocket vocale.\n${traceReport(voiceTrace)}`,
+  ).toBe(1);
+  await expect(page).toHaveURL(`${server.url}/conversation`);
+});
+
+test("le repli se referme au clavier et rend la Conversation en texte", async ({
   page,
   server,
 }) => {
@@ -96,24 +154,45 @@ test("un micro refusé ne crée ni WebSocket ni Client Console", async ({
 
   await page.goto(`${server.url}/conversation?voice=1`);
 
-  await expect(
-    page.getByText(/n'a pas pu démarrer automatiquement/),
-    'le lancement doit échouer sans promettre de Session',
-  ).toBeVisible();
-  await expect(page).toHaveURL(`${server.url}/conversation`);
+  const fallback = page.getByRole("dialog", { name: "Touchez pour parler" });
+  await expect(fallback).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(fallback).toHaveCount(0);
+  await expect(page.getByLabel("Message")).toBeVisible();
   expect(
     voiceTrace.sockets.length,
-    `une préparation échouée ne doit ouvrir aucune WebSocket.\n${traceReport(voiceTrace)}`,
+    `refermer le repli ne doit ouvrir aucune WebSocket.\n${traceReport(voiceTrace)}`,
   ).toBe(0);
+});
 
-  const status = (await (
-    await page.request.get(`${server.url}/api/status`)
-  ).json()) as { session?: { console?: unknown } };
+test("un navigateur sans voix affiche le refus existant, pas le repli", async ({
+  page,
+  server,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: undefined,
+      configurable: true,
+    });
+  });
+  const voiceTrace = watchVoice(page);
+  await signIn(page, server);
+
+  await page.goto(`${server.url}/conversation?voice=1`);
+
+  await expect(
+    page.getByRole("dialog", { name: "Touchez pour parler" }),
+    "un cas que le geste ne peut pas corriger ne doit pas proposer le repli",
+  ).toHaveCount(0);
+  await expect(
+    page
+      .getByRole("alert")
+      .filter({ hasText: "Conversation vocale indisponible" }),
+  ).toBeVisible();
   expect(
-    status.session?.console ?? false,
-    "aucun Client Console ne doit exister après un échec de préparation",
-  ).toBe(false);
-  await expect(page.getByLabel("Message")).toBeVisible();
+    voiceTrace.sockets.length,
+    `un navigateur sans voix ne doit ouvrir aucune WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
 });
 
 test("une Session d'un autre Client bloque sans WebSocket", async ({
