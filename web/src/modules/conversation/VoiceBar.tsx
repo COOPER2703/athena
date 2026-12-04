@@ -13,6 +13,10 @@ export interface VoiceBarProps {
   getLevel: () => number | null;
   onStop: () => void;
   onResume: () => void;
+  /** Le navigateur retient le son ou le micro tant qu'aucun geste n'a eu lieu. */
+  soundBlocked: boolean;
+  /** Depuis un geste : débloque la lecture et la capture suspendues. */
+  onEnableSound: () => void;
 }
 
 /**
@@ -22,7 +26,14 @@ export interface VoiceBarProps {
  * conversation, la croix est le seul contrôle, et l'état change sans voler le
  * focus. Une coupure affiche la tentative automatique, puis « Reprendre ».
  */
-export function VoiceBar({ state, getLevel, onStop, onResume }: VoiceBarProps) {
+export function VoiceBar({
+  state,
+  getLevel,
+  onStop,
+  onResume,
+  soundBlocked,
+  onEnableSound,
+}: VoiceBarProps) {
   const phase = state.phase;
   const active = phase === "listening" || phase === "replying";
   const interrupted =
@@ -76,6 +87,21 @@ export function VoiceBar({ state, getLevel, onStop, onResume }: VoiceBarProps) {
           </Button>
         </div>
       </div>
+
+      {soundBlocked ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p
+            role="status"
+            aria-live="polite"
+            className="text-xs leading-relaxed text-muted"
+          >
+            Le navigateur attend un geste pour activer le son et le micro.
+          </p>
+          <Button variant="secondary" size="sm" onClick={onEnableSound}>
+            Activer le son
+          </Button>
+        </div>
+      ) : null}
 
       {phase === "reconnecting" ? (
         <p role="status" aria-live="polite" className="text-xs text-warning">

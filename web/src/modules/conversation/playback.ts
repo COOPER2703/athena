@@ -20,8 +20,12 @@ export interface AudioPlayback {
   /**
    * Crée ou reprend le contexte **sans geste** et indique si la lecture peut
    * réellement tourner. Aucun audio n'est joué ni mis en file.
+   *
+   * `timeoutMs` borne la reprise : un navigateur qui attend un geste peut
+   * laisser la promesse en suspens, et le Lancement vocal ne doit pas rester
+   * bloqué pour autant. Zéro (défaut) attend sans borne.
    */
-  prepare(): Promise<boolean>;
+  prepare(timeoutMs?: number): Promise<boolean>;
   /**
    * Coupe le son et ferme le contexte **sans** rendre le lecteur inutilisable :
    * une préparation suivante recrée un contexte. Sert à abandonner un Lancement
@@ -74,14 +78,14 @@ export function createAudioPlayback(
     }
   };
 
-  const prepare = async (): Promise<boolean> => {
+  const prepare = async (timeoutMs = 0): Promise<boolean> => {
     const current = ensureContext();
     if (current === null) {
       return false;
     }
     if (current.state === "suspended") {
       try {
-        await current.resume();
+        await resumeWithin(current, timeoutMs);
       } catch {
         return false;
       }
@@ -154,4 +158,30 @@ function defaultContextFactory(): AudioContext | null {
     return null;
   }
   return new Constructor();
+}
+
+/**
+ * Reprend un contexte, avec une borne facultative.
+ *
+ * Un navigateur qui exige un geste peut laisser `resume()` en suspens sans
+ * jamais rejeter. La borne rend la main pour que l'appelant décide de
+ * poursuivre ; le contexte reste alors suspendu et se reprendra plus tard.
+ */
+function resumeWithin(context: AudioContext, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) {
+    return context.resume();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    context.resume().then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      (reason: unknown) => {
+        clearTimeout(timer);
+        reject(reason);
+      },
+    );
+  });
 }

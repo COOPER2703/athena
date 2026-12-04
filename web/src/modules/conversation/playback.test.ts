@@ -68,6 +68,21 @@ describe("createAudioPlayback", () => {
     expect(context.createBuffer).not.toHaveBeenCalled();
   });
 
+  it("rend la main quand la reprise ne répond pas dans le délai", async () => {
+    vi.useFakeTimers();
+    const context = new FakeAudioContext();
+    context.state = "suspended";
+    // Un navigateur qui attend un geste peut laisser la promesse en suspens.
+    context.resume.mockImplementation(() => new Promise(() => undefined));
+    const playback = playbackWith(context);
+
+    const pending = playback.prepare(50);
+    await vi.advanceTimersByTimeAsync(60);
+
+    await expect(pending).resolves.toBe(false);
+    vi.useRealTimers();
+  });
+
   it("garde le déblocage gestuel existant", async () => {
     const context = new FakeAudioContext();
     context.state = "suspended";

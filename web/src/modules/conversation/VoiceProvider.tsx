@@ -40,6 +40,14 @@ export type AutomaticVoiceStart =
   /** Navigateur non supporté ou contexte non sûr : le refus existant est affiché. */
   | { status: "unsupported"; code: CaptureFailureCode };
 
+/**
+ * Délai maximal accordé à la reprise de la lecture avant d'ouvrir la session.
+ *
+ * Sans geste, un navigateur peut laisser `resume()` en suspens. Le lancement ne
+ * doit pas rester bloqué : la session démarre et un geste débloquera le son.
+ */
+const PLAYBACK_PREPARE_TIMEOUT_MS = 1_200;
+
 /** Ce que la coquille et la Conversation consomment de la voix. */
 export interface VoiceConversation {
   state: VoiceState;
@@ -71,6 +79,13 @@ export interface VoiceConversation {
   settle(drop: number): void;
   /** Niveau RMS du micro pour l'onde, ou `null` si l'analyse est indisponible. */
   getLevel(): number | null;
+  /**
+   * Vrai quand le navigateur retient la lecture ou le micro faute de geste.
+   * La session tourne quand même ; un tap débloque le son et la capture.
+   */
+  soundBlocked: boolean;
+  /** Depuis un geste : reprend la lecture et la capture suspendues. */
+  enableSound(): void;
 }
 
 const VoiceContext = createContext<VoiceConversation | null>(null);
@@ -97,6 +112,7 @@ export function VoiceProvider({
   children: ReactNode;
 }) {
   const [state, setState] = useState<VoiceState>(idleVoice);
+  const [soundBlocked, setSoundBlocked] = useState(false);
   const stateRef = useRef<VoiceState>(state);
   const socketRef = useRef<VoiceConnection | null>(null);
   const socketReadyRef = useRef(false);
@@ -157,6 +173,7 @@ export function VoiceProvider({
       player.stop();
       stopCapture();
       releasePrepared();
+      setSoundBlocked(false);
       apply(event);
     },
     [apply, clearReconnect, closeSocket, player, releasePrepared, stopCapture],
@@ -335,6 +352,7 @@ export function VoiceProvider({
     closeSocket();
     stopCapture();
     releasePrepared();
+    setSoundBlocked(false);
     const support = voiceSupport();
     if (!support.ok) {
       // Une tentative qui échoue avant le socket laisse la barre de saisie et
@@ -367,27 +385,21 @@ export function VoiceProvider({
   ]);
 
   /**
-   * Étapes 1 et 2 du démarrage automatique : lecture puis capture.
+   * Étapes 1 et 2 du démarrage automatique : lecture et capture, en parallèle.
    *
-   * Rend une capture prête, ou `null` après avoir libéré flux, contexte et
-   * capture. La WebSocket n'est jamais touchée ici : un échec ne crée donc ni
-   * Client Console ni Session. La libération du lecteur reste à l'appelant,
-   * qui sait si la préparation a commencé.
+   * La lecture n'est plus un préalable : si le navigateur la retient faute de
+   * geste, le micro s'ouvre quand même et la session démarre. L'appelant sait
+   * alors proposer un geste discret au lieu du repli. Un échec du micro rend
+   * `null` après avoir libéré flux, contexte et capture ; la WebSocket n'est
+   * jamais touchée ici, donc aucun Client Console ni Session n'est créé.
    */
   const prepareAutomaticAudio = useCallback(
     async (
       generation: number,
       signal: AbortSignal | undefined,
       abandoned: () => boolean,
-    ): Promise<VoiceCapture | null> => {
-      const playbackReady = await player.prepare();
-      if (abandoned()) {
-        return null;
-      }
-      if (!playbackReady) {
-        return null;
-      }
-
+    ): Promise<{ capture: VoiceCapture; playbackReady: boolean } | null> => {
+      const playback = player.prepare(PLAYBACK_PREPARE_TIMEOUT_MS);
       const context = prepareCaptureContext();
       let stream: MediaStream;
       try {
@@ -420,7 +432,12 @@ export function VoiceProvider({
           capture.stop();
           return null;
         }
-        return capture;
+        const playbackReady = await playback;
+        if (abandoned()) {
+          capture.stop();
+          return null;
+        }
+        return { capture, playbackReady };
       } catch {
         // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
         return null;
@@ -448,6 +465,7 @@ export function VoiceProvider({
       closeSocket();
       stopCapture();
       releasePrepared();
+      setSoundBlocked(false);
       const support = voiceSupport();
       if (!support.ok) {
         // Un navigateur incapable de voix garde l'avertissement existant : le
@@ -479,22 +497,25 @@ export function VoiceProvider({
         }
       };
       document.addEventListener("visibilitychange", abandonWhenHidden);
-      let playbackPrepared = false;
+      let preparationStarted = false;
       let started = false;
       try {
-        playbackPrepared = true;
-        const capture = await prepareAutomaticAudio(
+        preparationStarted = true;
+        const prepared = await prepareAutomaticAudio(
           generation,
           signal,
           abandoned,
         );
-        if (capture === null || abandoned()) {
-          capture?.stop();
+        if (prepared === null || abandoned()) {
+          prepared?.capture.stop();
           return { status: "blocked" };
         }
+        const { capture, playbackReady } = prepared;
         captureRef.current = capture;
 
-        // Lecture et micro sont prêts : seule la WebSocket reste à ouvrir.
+        // La session part même si la lecture est retenue : c'est le geste qui
+        // la débloquera, sans redemander le micro ni rouvrir de WebSocket.
+        setSoundBlocked(!playbackReady || !capture.ready());
         player.unlock();
         apply({ type: "start", baselineId });
         openSocket("start", generation);
@@ -504,7 +525,7 @@ export function VoiceProvider({
         document.removeEventListener("visibilitychange", abandonWhenHidden);
         // Un abandon ne doit pas condamner la lecture : `release` ferme le
         // contexte préparé, une reprise manuelle en recréera un.
-        if (playbackPrepared && !started) {
+        if (preparationStarted && !started) {
           player.release();
         }
       }
@@ -568,6 +589,43 @@ export function VoiceProvider({
   const getLevel = useCallback((): number | null => {
     return captureRef.current?.readLevel() ?? null;
   }, []);
+
+  /**
+   * Reprise depuis un geste : la lecture et la capture suspendues repartent.
+   *
+   * `prepare` et `resume` sont bornés : un navigateur qui refuse encore laisse
+   * le bandeau en place plutôt que de bloquer la promesse.
+   */
+  const enableSound = useCallback(() => {
+    const capture = captureRef.current;
+    const generation = generationRef.current;
+    void Promise.all([
+      player.prepare(PLAYBACK_PREPARE_TIMEOUT_MS),
+      capture?.resume() ?? Promise.resolve(true),
+    ]).then(([playbackReady, captureReady]) => {
+      // Une conversation terminée entre-temps ne doit pas rallumer l'invite.
+      if (generation === generationRef.current) {
+        setSoundBlocked(!playbackReady || !captureReady);
+      }
+    });
+  }, [player]);
+
+  // Le premier geste n'importe où sur la page suffit : l'utilisateur n'a pas à
+  // viser le bouton. Le bouton reste le chemin explicite et accessible.
+  useEffect(() => {
+    if (!soundBlocked) {
+      return;
+    }
+    const onGesture = () => {
+      enableSound();
+    };
+    window.addEventListener("pointerdown", onGesture, { once: true });
+    window.addEventListener("keydown", onGesture, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", onGesture);
+      window.removeEventListener("keydown", onGesture);
+    };
+  }, [enableSound, soundBlocked]);
 
   // Barge-in local : deux mesures hautes consécutives coupent la file de
   // lecture. Le serveur, lui, reçoit l'audio et laisse Gemini interrompre.
@@ -639,6 +697,7 @@ export function VoiceProvider({
     releasePrepared();
     bargeSamplesRef.current = 0;
     bargeStoppedRef.current = false;
+    setSoundBlocked(false);
     const reset = idleVoice();
     stateRef.current = reset;
     setState(reset);
@@ -661,12 +720,16 @@ export function VoiceProvider({
       dismiss,
       settle,
       getLevel,
+      soundBlocked,
+      enableSound,
     }),
     [
       dismiss,
+      enableSound,
       getLevel,
       resume,
       settle,
+      soundBlocked,
       start,
       startAutomatically,
       state,
