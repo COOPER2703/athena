@@ -12,11 +12,14 @@ import {
 import { describeCode } from "../../api/errors";
 import { connectVoice, type VoiceConnection } from "../../api/voice";
 import {
+  acquireMicrophone,
   CaptureError,
+  MICROPHONE_TIMEOUT_MS,
   prepareCaptureContext,
   releaseCaptureContext,
   startCapture,
   voiceSupport,
+  type CaptureFailureCode,
   type VoiceCapture,
 } from "./capture";
 import { useAudioPlayer } from "./useAudioPlayer";
@@ -29,6 +32,14 @@ import {
   type VoiceState,
 } from "./voice";
 
+/** Résultat d'un démarrage automatique, sans geste de l'utilisateur. */
+export type AutomaticVoiceStart =
+  | { status: "started" }
+  /** Lecture ou micro indisponible : rien n'a été créé, le repli peut agir. */
+  | { status: "blocked" }
+  /** Navigateur non supporté ou contexte non sûr : le refus existant est affiché. */
+  | { status: "unsupported"; code: CaptureFailureCode };
+
 /** Ce que la coquille et la Conversation consomment de la voix. */
 export interface VoiceConversation {
   state: VoiceState;
@@ -38,6 +49,18 @@ export interface VoiceConversation {
    * sert pour ne pas confondre une parole ancienne avec un mot en direct.
    */
   start(baselineId: number): void;
+  /**
+   * Démarre sans geste : vérifie la lecture, acquiert le micro et ouvre le
+   * graphe de capture **avant** toute WebSocket. Un échec ne crée aucun Client
+   * Console ni Session ; le repli gestuel garde la main.
+   *
+   * `signal` abandonne une préparation en cours — navigation hors de la
+   * Conversation, démontage — en libérant flux, capture et lecture.
+   */
+  startAutomatically(
+    baselineId: number,
+    signal?: AbortSignal,
+  ): Promise<AutomaticVoiceStart>;
   /** La croix termine et rend la barre de saisie. */
   stop(): void;
   /** « Reprendre » après une coupure, avec le micro déjà ouvert. */
@@ -181,10 +204,20 @@ export function VoiceProvider({
   );
 
   const openSocket = useCallback(
-    (mode: "start" | "reconnect") => {
+    (mode: "start" | "reconnect", preparedGeneration?: number) => {
       clearReconnect();
-      closeSocket();
-      const generation = generationRef.current;
+      let generation: number;
+      if (preparedGeneration === undefined) {
+        closeSocket();
+        generation = generationRef.current;
+      } else {
+        // Le Lancement vocal a déjà préparé micro et capture sous cette
+        // génération : la conserver, sinon les trames seraient ignorées.
+        if (preparedGeneration !== generationRef.current) {
+          return;
+        }
+        generation = preparedGeneration;
+      }
 
       const connection = connectVoice({
         onReady: () => {
@@ -333,6 +366,163 @@ export function VoiceProvider({
     stopCapture,
   ]);
 
+  /**
+   * Étapes 1 et 2 du démarrage automatique : lecture puis capture.
+   *
+   * Rend une capture prête, ou `null` après avoir libéré flux, contexte et
+   * capture. La WebSocket n'est jamais touchée ici : un échec ne crée donc ni
+   * Client Console ni Session. La libération du lecteur reste à l'appelant,
+   * qui sait si la préparation a commencé.
+   */
+  const prepareAutomaticAudio = useCallback(
+    async (
+      generation: number,
+      signal: AbortSignal | undefined,
+      abandoned: () => boolean,
+    ): Promise<VoiceCapture | null> => {
+      const playbackReady = await player.prepare();
+      if (abandoned()) {
+        return null;
+      }
+      if (!playbackReady) {
+        return null;
+      }
+
+      const context = prepareCaptureContext();
+      let stream: MediaStream;
+      try {
+        stream = await acquireMicrophone(MICROPHONE_TIMEOUT_MS, signal);
+      } catch {
+        releaseCaptureContext(context);
+        return null;
+      }
+      if (abandoned()) {
+        stopTracks(stream);
+        releaseCaptureContext(context);
+        return null;
+      }
+
+      try {
+        const capture = await startCapture({
+          stream,
+          context,
+          onFrame: (pcm) => {
+            if (
+              generation !== generationRef.current ||
+              !socketReadyRef.current
+            ) {
+              return;
+            }
+            socketRef.current?.send(pcm);
+          },
+        });
+        if (abandoned()) {
+          capture.stop();
+          return null;
+        }
+        return capture;
+      } catch {
+        // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
+        return null;
+      }
+    },
+    [player],
+  );
+
+  const startAutomatically = useCallback(
+    async (
+      baselineId: number,
+      signal?: AbortSignal,
+    ): Promise<AutomaticVoiceStart> => {
+      if (!active || voiceBarVisible(stateRef.current.phase)) {
+        return { status: "blocked" };
+      }
+      if (signal?.aborted === true) {
+        return { status: "blocked" };
+      }
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return { status: "blocked" };
+      }
+      // Un départ neuf repart d'un micro propre, exactement comme le tap.
+      clearReconnect();
+      closeSocket();
+      stopCapture();
+      releasePrepared();
+      const support = voiceSupport();
+      if (!support.ok) {
+        // Un navigateur incapable de voix garde l'avertissement existant : le
+        // repli gestuel ne pourrait pas le corriger.
+        apply({ type: "start", baselineId });
+        finish({
+          type: "refused",
+          code: support.code,
+          message: describeCode(support.code),
+        });
+        return { status: "unsupported", code: support.code };
+      }
+
+      // Cette génération couvre la préparation **et** la WebSocket qui suivra :
+      // une trame du micro n'est envoyée qu'après `ready`.
+      const generation = generationRef.current;
+      // Le signal d'abandon et la génération disent la même chose : quitter la
+      // Conversation ou passer en arrière-plan doit faire échouer chaque étape.
+      const abandoned = () =>
+        signal?.aborted === true ||
+        !active ||
+        generation !== generationRef.current;
+
+      // Passer en arrière-plan pendant la préparation abandonne le lancement :
+      // aucune ressource ne doit rester ouverte pour un onglet masqué.
+      const abandonWhenHidden = () => {
+        if (document.visibilityState === "hidden") {
+          generationRef.current += 1;
+        }
+      };
+      document.addEventListener("visibilitychange", abandonWhenHidden);
+      let playbackPrepared = false;
+      let started = false;
+      try {
+        playbackPrepared = true;
+        const capture = await prepareAutomaticAudio(
+          generation,
+          signal,
+          abandoned,
+        );
+        if (capture === null || abandoned()) {
+          capture?.stop();
+          return { status: "blocked" };
+        }
+        captureRef.current = capture;
+
+        // Lecture et micro sont prêts : seule la WebSocket reste à ouvrir.
+        player.unlock();
+        apply({ type: "start", baselineId });
+        openSocket("start", generation);
+        started = true;
+        return { status: "started" };
+      } finally {
+        document.removeEventListener("visibilitychange", abandonWhenHidden);
+        // Un abandon ne doit pas condamner la lecture : `release` ferme le
+        // contexte préparé, une reprise manuelle en recréera un.
+        if (playbackPrepared && !started) {
+          player.release();
+        }
+      }
+    },
+    [
+      active,
+      apply,
+      clearReconnect,
+      closeSocket,
+      finish,
+      openSocket,
+      player,
+      prepareAutomaticAudio,
+      releasePrepared,
+      stopCapture,
+    ],
+  );
+
   const resume = useCallback(() => {
     if (!active || stateRef.current.phase !== "interrupted") {
       return;
@@ -462,8 +652,26 @@ export function VoiceProvider({
   ]);
 
   const value = useMemo<VoiceConversation>(
-    () => ({ state, start, stop, resume, dismiss, settle, getLevel }),
-    [dismiss, getLevel, resume, settle, start, state, stop],
+    () => ({
+      state,
+      start,
+      startAutomatically,
+      stop,
+      resume,
+      dismiss,
+      settle,
+      getLevel,
+    }),
+    [
+      dismiss,
+      getLevel,
+      resume,
+      settle,
+      start,
+      startAutomatically,
+      state,
+      stop,
+    ],
   );
 
   return (
@@ -480,6 +688,13 @@ export function useVoiceConversation(): VoiceConversation {
     );
   }
   return value;
+}
+
+/** Coupe un flux pas encore confié à une capture, sans supposer ses pistes. */
+function stopTracks(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
+    track.stop();
+  }
 }
 
 /**
