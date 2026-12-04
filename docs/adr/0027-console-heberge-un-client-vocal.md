@@ -166,26 +166,34 @@ la trame `ready`, et aucun Client Console n'est créé tant que la préparation 
 ### Vérification préalable et règle audio
 
 Après le premier chargement du Journal — dont l'identifiant maximal fixe le repère de départ,
-comme au démarrage manuel — le lancement relit l'occupation réelle, puis vérifie que le
-contexte de lecture peut réellement tourner et acquiert le micro avec une attente bornée
-(10 s) avant d'ouvrir la WebSocket vocale. Un échec libère le flux et les contextes sans
-toucher au serveur : ni Client Console, ni Session, ni Tour. Une erreur de Journal mène au
-repli plutôt qu'à un repère hasardeux.
+comme au démarrage manuel — le lancement relit l'occupation réelle, puis tente en parallèle la
+reprise de la lecture et l'acquisition du micro avec une attente bornée (10 s). La lecture
+n'est **pas** un préalable : un navigateur de bureau qui la retient faute de geste laisse
+néanmoins ouvrir le micro, et la session démarre. Seul un micro réellement indisponible
+(permission refusée, appareil absent, iOS sans geste) mène au repli. Une erreur de Journal mène
+au repli plutôt qu'à un repère hasardeux.
+
+Les reprises de contexte sont elles aussi bornées : un `resume()` qui reste en suspens ne
+bloque ni la session ni le rendu. Quand la lecture ou la capture reste suspendue, la barre
+vocale affiche une invite discrète « Activer le son » — jamais le ton d'un avertissement — et
+le premier geste n'importe où sur la page reprend les deux contextes, sans redemander le micro
+ni rouvrir de WebSocket.
 
 L'acquisition du micro est donc anticipée pour l'essai automatique, mais **aucune trame audio
 n'est envoyée avant `ready`** : la règle « le micro n'émet qu'après `ready` » reste vraie pour
-le transport. Le démarrage manuel garde le geste comme déblocage de la lecture et de la
-capture.
+le transport. Le démarrage manuel garde le geste comme déblocage immédiat de la lecture et de
+la capture.
 
 ### Repli gestuel
 
-Si la préparation échoue pour une cause qu'un geste peut corriger — micro refusé ou
-indisponible, lecture suspendue, page passée en arrière-plan, Journal illisible —, un écran
-plein « Touchez pour parler » l'explique et propose un grand bouton « Parler ». Le tap emprunte
-le démarrage gestuel ordinaire, jamais le chemin automatique qui vient d'échouer ; « Continuer
-en texte » ou Échap referme l'écran. Un navigateur sans voix ou un contexte non sécurisé ne
-passe pas par ce repli : l'avertissement de refus existant s'affiche, car un tap ne peut pas
-corriger la cause.
+Si la préparation du micro échoue pour une cause qu'un geste peut corriger — micro refusé ou
+indisponible, page passée en arrière-plan, Journal illisible —, un écran plein « Touchez pour
+parler » l'explique et propose un grand bouton « Parler ». Une lecture simplement suspendue ne
+passe plus par cet écran : la session démarre et l'invite « Activer le son » suffit. Le tap du
+repli emprunte le démarrage gestuel ordinaire, jamais le chemin automatique qui vient
+d'échouer ; « Continuer en texte » ou Échap referme l'écran. Un navigateur sans voix ou un
+contexte non sécurisé ne passe pas par ce repli : l'avertissement de refus existant s'affiche,
+car un tap ne peut pas corriger la cause.
 
 ### Occupation et non-préemption
 

@@ -8,6 +8,7 @@
  */
 
 import { AUDIO_SAMPLE_RATE, pcm16ToFloat32 } from "./audio";
+import { resumeAudioContext } from "./audioContext";
 
 /** Contrat public du lecteur, identique pour le Tour et la Session vocale. */
 export interface AudioPlayback {
@@ -20,8 +21,12 @@ export interface AudioPlayback {
   /**
    * Crée ou reprend le contexte **sans geste** et indique si la lecture peut
    * réellement tourner. Aucun audio n'est joué ni mis en file.
+   *
+   * `timeoutMs` borne la reprise : un navigateur qui attend un geste peut
+   * laisser la promesse en suspens, et le Lancement vocal ne doit pas rester
+   * bloqué pour autant. Zéro (défaut) attend sans borne.
    */
-  prepare(): Promise<boolean>;
+  prepare(timeoutMs?: number): Promise<boolean>;
   /**
    * Coupe le son et ferme le contexte **sans** rendre le lecteur inutilisable :
    * une préparation suivante recrée un contexte. Sert à abandonner un Lancement
@@ -74,19 +79,12 @@ export function createAudioPlayback(
     }
   };
 
-  const prepare = async (): Promise<boolean> => {
+  const prepare = async (timeoutMs = 0): Promise<boolean> => {
     const current = ensureContext();
     if (current === null) {
       return false;
     }
-    if (current.state === "suspended") {
-      try {
-        await current.resume();
-      } catch {
-        return false;
-      }
-    }
-    return current.state === "running";
+    return resumeAudioContext(current, timeoutMs);
   };
 
   const push = (pcm: Uint8Array) => {

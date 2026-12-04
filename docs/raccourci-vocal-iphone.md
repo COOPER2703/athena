@@ -55,6 +55,15 @@ qu'une conversation a commencé avant d'avoir reçu la confirmation du serveur.
 Le paramètre est consommé une fois : un rechargement ou un retour arrière ne relance pas la
 voix. Relancer le raccourci ajoute de nouveau `voice=1` et produit une nouvelle intention.
 
+## Bureau
+
+Sur un navigateur de bureau, le lien peut démarrer l'enregistrement sans clic dès que le micro
+est autorisé. Si le navigateur retient encore la lecture audio faute de geste, la session
+démarre quand même et la barre vocale propose **« Activer le son »** : un seul clic débloque
+le son et le micro, sans écran d'avertissement. Autoriser le son du site dans le navigateur
+(Chrome : Paramètres des sites → Son → Autoriser) supprime ce dernier clic aux visites
+suivantes.
+
 ## Tests et limites
 
 Le scheme `webapp://` n'est pas testable dans Playwright. Les parcours de bout en bout

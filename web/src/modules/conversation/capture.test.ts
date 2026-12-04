@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   acquireMicrophone,
+  CONTEXT_RESUME_TIMEOUT_MS,
   MICROPHONE_TIMEOUT_MS,
   startCapture,
 } from "./capture";
@@ -99,6 +100,78 @@ describe("startCapture", () => {
     // contexte préparé, sans seconde demande.
     expect(stream.tracks[0]?.stop).toHaveBeenCalledTimes(1);
     expect(context.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("rend la capture quand un contexte suspendu ne répond pas", async () => {
+    vi.useFakeTimers();
+    const stream = new FakeStream();
+    const context = new FakeAudioContext();
+    context.state = "suspended";
+    // Sans geste, la reprise peut rester en suspens indéfiniment.
+    context.resume.mockImplementation(() => new Promise(() => undefined));
+
+    const pending = startCapture({
+      stream: stream as unknown as MediaStream,
+      context: context as unknown as AudioContext,
+      onFrame: vi.fn(),
+    });
+    await vi.advanceTimersByTimeAsync(CONTEXT_RESUME_TIMEOUT_MS + 1);
+    const capture = await pending;
+
+    // La session peut démarrer sans attendre : le contexte se reprendra au
+    // premier geste, sans redemander le micro.
+    expect(capture.ready()).toBe(false);
+    capture.stop();
+    vi.useRealTimers();
+  });
+
+  it("reprend un contexte suspendu à la demande et le signale", async () => {
+    vi.useFakeTimers();
+    const stream = new FakeStream();
+    const context = new FakeAudioContext();
+    context.state = "suspended";
+    context.resume.mockImplementation(async () => undefined);
+
+    const pending = startCapture({
+      stream: stream as unknown as MediaStream,
+      context: context as unknown as AudioContext,
+      onFrame: vi.fn(),
+    });
+    await vi.advanceTimersByTimeAsync(CONTEXT_RESUME_TIMEOUT_MS + 1);
+    const capture = await pending;
+    expect(capture.ready()).toBe(false);
+
+    context.resume.mockImplementation(async () => {
+      context.state = "running";
+    });
+    await expect(capture.resume()).resolves.toBe(true);
+    expect(capture.ready()).toBe(true);
+
+    capture.stop();
+    vi.useRealTimers();
+  });
+
+  it("borne la reprise demandée par un geste", async () => {
+    vi.useFakeTimers();
+    const stream = new FakeStream();
+    const context = new FakeAudioContext();
+    context.state = "suspended";
+    context.resume.mockImplementation(() => new Promise(() => undefined));
+
+    const pending = startCapture({
+      stream: stream as unknown as MediaStream,
+      context: context as unknown as AudioContext,
+      onFrame: vi.fn(),
+    });
+    await vi.advanceTimersByTimeAsync(CONTEXT_RESUME_TIMEOUT_MS + 1);
+    const capture = await pending;
+
+    const resumed = capture.resume();
+    await vi.advanceTimersByTimeAsync(CONTEXT_RESUME_TIMEOUT_MS + 1);
+    await expect(resumed).resolves.toBe(false);
+
+    capture.stop();
+    vi.useRealTimers();
   });
 
   it("attend la permission manuelle sans borne de temps", async () => {

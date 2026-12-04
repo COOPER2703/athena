@@ -10,6 +10,8 @@
  * Ce module touche au DOM : la machine à états, elle, reste pure (`voice.ts`).
  */
 
+import { resumeAudioContext } from "./audioContext";
+
 /** Code stable d'un échec de capture, traduit par `describeCode`. */
 export type CaptureFailureCode =
   | "microphone_denied"
@@ -36,6 +38,13 @@ export interface VoiceCapture {
   readonly stream: MediaStream;
   /** Niveau RMS entre 0 et 1, ou `null` si l'analyse n'est pas disponible. */
   readLevel(): number | null;
+  /** Le contexte traite-t-il réellement l'audio ? Faux tant qu'il est suspendu. */
+  ready(): boolean;
+  /**
+   * Reprend un contexte suspendu faute de geste. À appeler depuis un geste ;
+   * rend `true` quand le contexte tourne réellement.
+   */
+  resume(): Promise<boolean>;
   /** Coupe les pistes, déconnecte le graphe et ferme le contexte. Idempotent. */
   stop(): void;
 }
@@ -61,6 +70,14 @@ export interface VoiceCaptureOptions {
 
 /** Délai maximal accordé à `getUserMedia` pour rendre la main. */
 export const MICROPHONE_TIMEOUT_MS = 10_000;
+
+/**
+ * Délai maximal accordé à la reprise d'un contexte de capture.
+ *
+ * Sans geste, `resume()` peut rester en suspens : la session démarre quand même
+ * et le contexte se reprendra au premier geste.
+ */
+export const CONTEXT_RESUME_TIMEOUT_MS = 1_000;
 
 const MICROPHONE_CONSTRAINTS: MediaStreamConstraints = {
   audio: {
@@ -273,8 +290,10 @@ export async function startCapture(
     }
     if (context.state === "suspended") {
       // Le tap d'origine est encore proche : la reprise explicite évite un
-      // contexte muet sur les navigateurs qui suspendent à la création.
-      await context.resume().catch(() => undefined);
+      // contexte muet sur les navigateurs qui suspendent à la création. Sans
+      // geste, la promesse peut rester en suspens : on borne, la session
+      // démarrera et le premier geste reprendra le contexte.
+      await resumeAudioContext(context, CONTEXT_RESUME_TIMEOUT_MS);
     }
 
     const source = context.createMediaStreamSource(stream);
@@ -321,6 +340,12 @@ export async function startCapture(
 
     return {
       stream,
+      ready(): boolean {
+        return activeContext.state === "running";
+      },
+      async resume(): Promise<boolean> {
+        return resumeAudioContext(activeContext, CONTEXT_RESUME_TIMEOUT_MS);
+      },
       readLevel(): number | null {
         if (stopped || analyser === null || samples === null) {
           return null;

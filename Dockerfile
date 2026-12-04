@@ -55,9 +55,10 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=0
 # PyAudio est une dépendance déclarée (elle sert au Client desktop, pas au
-# Serveur) et n'a pas de wheel Linux : il faut la compiler.
+# Serveur) et n'a pas de wheel Linux : il faut la compiler. `git` est requis par
+# uv pour résoudre `openwakeword`, épinglé par URL Git dans `pyproject.toml`.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential portaudio19-dev \
+ && apt-get install -y --no-install-recommends build-essential portaudio19-dev git \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY pyproject.toml uv.lock ./

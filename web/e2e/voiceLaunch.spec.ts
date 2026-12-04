@@ -61,6 +61,44 @@ async function delayMicrophone(page: Page, delayMs: number): Promise<void> {
   }, delayMs);
 }
 
+/**
+ * Simule la politique d'autoplay : le premier contexte audio (la lecture) reste
+ * suspendu tant qu'un geste ne l'a pas repris deux fois. Le contexte de capture,
+ * créé ensuite, reste normal.
+ */
+async function blockFirstPlayback(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const Original = window.AudioContext;
+    let created = 0;
+    let resumes = 0;
+    class BlockedFirstContext extends Original {
+      constructor(...args: ConstructorParameters<typeof AudioContext>) {
+        super(...args);
+        created += 1;
+        if (created !== 1) {
+          return;
+        }
+        const resume = this.resume.bind(this);
+        Object.defineProperty(this, "state", {
+          configurable: true,
+          get: () => (resumes >= 2 ? "running" : "suspended"),
+        });
+        this.resume = () => {
+          resumes += 1;
+          if (resumes < 2) {
+            return new Promise<void>(() => undefined);
+          }
+          return resume();
+        };
+      }
+    }
+    Object.defineProperty(window, "AudioContext", {
+      configurable: true,
+      value: BlockedFirstContext,
+    });
+  });
+}
+
 test("voice=1 démarre sans clic, nettoie l'URL et ne rejoue pas au rechargement", async ({
   page,
   server,
@@ -103,6 +141,45 @@ test("voice=1 démarre sans clic, nettoie l'URL et ne rejoue pas au rechargement
   ).toBe(socketsBeforeReload);
   await expect(voiceBar).toHaveCount(0);
   await expect(page.getByLabel("Message")).toBeVisible();
+});
+
+test("une lecture bloquée démarre la voix et propose d'activer le son", async ({
+  page,
+  server,
+}) => {
+  await blockFirstPlayback(page);
+  await installVoiceProbe(page);
+  const voiceTrace = watchVoice(page);
+  await signIn(page, server);
+
+  await page.goto(`${server.url}/conversation?voice=1`);
+
+  const voiceBar = page.getByRole("region", {
+    name: "Conversation vocale",
+  });
+  await expectVoiceReady(voiceBar, voiceTrace);
+
+  // La lecture retenue ne condamne plus le lancement : pas de repli modal.
+  await expect(
+    page.getByRole("dialog", { name: "Touchez pour parler" }),
+    "une lecture suspendue ne doit pas ouvrir le repli gestuel",
+  ).toHaveCount(0);
+
+  const enable = voiceBar.getByRole("button", { name: "Activer le son" });
+  await expect(
+    enable,
+    "le geste manquant doit être proposé sans ton d'avertissement",
+  ).toBeVisible();
+
+  // Un geste n'importe où sur la page débloque la lecture : l'invite disparaît
+  // sans viser le bouton, et la session reste.
+  await page.getByRole("heading", { name: "Conversation", level: 1 }).click();
+  await expect(enable).toHaveCount(0);
+  await expect(voiceBar).toBeVisible();
+  expect(
+    voiceTrace.sockets.length,
+    `un seul démarrage suffit, sans rouvrir de WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(1);
 });
 
 test("un micro refusé affiche le repli sans rien créer, puis le tap démarre la voix", async ({
