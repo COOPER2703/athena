@@ -28,3 +28,25 @@ export function voiceSessionActive(status: unknown): boolean {
   const console = (session as { console?: unknown }).console;
   return console !== true;
 }
+
+/**
+ * Vrai dès que le noyau n'est plus au Repos, même avant qu'une Session n'ait
+ * un identifiant.
+ *
+ * Au **Lancement vocal**, un Tour en cours et une Session en cours occupent
+ * tous deux la place : le serveur refuserait de toute façon. La règle est donc
+ * plus large que `voiceSessionActive`, qui sert seulement à avertir du texte
+ * pendant une Session vocale et doit ignorer le Tour local (ADR-0024).
+ */
+export function sessionOccupied(status: unknown): boolean {
+  if (typeof status !== "object" || status === null) {
+    return false;
+  }
+  const session = (status as { session?: unknown }).session;
+  if (typeof session !== "object" || session === null) {
+    return false;
+  }
+  const state = (session as { state?: unknown }).state;
+  return typeof state === "string" && state !== "" && state !== "Idle";
+}
+

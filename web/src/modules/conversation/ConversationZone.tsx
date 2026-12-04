@@ -24,6 +24,8 @@ import { useMuted } from "./useMuted";
 import { useTurn } from "./useTurn";
 import { useVoiceConversation } from "./VoiceProvider";
 import { VoiceBar } from "./VoiceBar";
+import { VoiceLaunchStatus } from "./VoiceLaunchStatus";
+import { useVoiceLaunch } from "./useVoiceLaunch";
 import {
   voiceBarVisible,
   voiceEndCopy,
@@ -183,6 +185,13 @@ export function ConversationZone() {
 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
+  const launch = useVoiceLaunch({
+    journalReady: thread.data !== undefined,
+    journalFailed: thread.isError,
+    entries,
+    busy: turn.streaming,
+    startAutomatically: voice.startAutomatically,
+  });
   const startVoice = useCallback(() => {
     // Repère du Journal : une parole antérieure identique ne doit pas
     // absorber les mots prononcés maintenant.
@@ -245,6 +254,8 @@ export function ConversationZone() {
   return (
     <div className="flex flex-col gap-5 px-5 py-6 sm:px-8 lg:h-full lg:min-h-0 lg:px-10 lg:py-8">
       <div className="flex flex-col gap-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
+        <VoiceLaunchStatus state={launch.state} onDismiss={launch.dismiss} />
+
         {voiceSession ? (
           <Notice tone="warning" title="Session vocale en cours">
             Athena tient une session vocale avec un Client : elle ne peut pas

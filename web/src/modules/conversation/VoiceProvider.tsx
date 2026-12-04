@@ -364,6 +364,9 @@ export function VoiceProvider({
       if (!active || voiceBarVisible(stateRef.current.phase)) {
         return { status: "blocked" };
       }
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return { status: "blocked" };
+      }
       // Un départ neuf repart d'un micro propre, exactement comme le tap.
       clearReconnect();
       closeSocket();
@@ -386,62 +389,75 @@ export function VoiceProvider({
       // une trame du micro n'est envoyée qu'après `ready`.
       const generation = generationRef.current;
 
-      // 1. La lecture doit réellement pouvoir tourner, sans geste.
-      const playbackReady = await player.prepare();
-      if (!active || generation !== generationRef.current) {
-        return { status: "blocked" };
-      }
-      if (!playbackReady) {
-        return { status: "blocked" };
-      }
-
-      // 2. Le micro est acquis et le graphe de capture ouvert avant tout
-      //    socket : un refus ici ne crée ni Client Console ni Session.
-      const context = prepareCaptureContext();
-      let stream: MediaStream;
-      try {
-        stream = await acquireMicrophone();
-      } catch {
-        releaseCaptureContext(context);
-        return { status: "blocked" };
-      }
-      if (!active || generation !== generationRef.current) {
-        for (const track of stream.getTracks()) {
-          track.stop();
+      // Passer en arrière-plan pendant la préparation abandonne le lancement :
+      // aucune ressource ne doit rester ouverte pour un onglet masqué. Le
+      // numéro de génération suffit à faire échouer chaque étape en cours.
+      const abandonWhenHidden = () => {
+        if (document.visibilityState === "hidden") {
+          generationRef.current += 1;
         }
-        releaseCaptureContext(context);
-        return { status: "blocked" };
-      }
-
+      };
+      document.addEventListener("visibilitychange", abandonWhenHidden);
       try {
-        const capture = await startCapture({
-          stream,
-          context,
-          onFrame: (pcm) => {
-            if (
-              generation !== generationRef.current ||
-              !socketReadyRef.current
-            ) {
-              return;
-            }
-            socketRef.current?.send(pcm);
-          },
-        });
+        // 1. La lecture doit réellement pouvoir tourner, sans geste.
+        const playbackReady = await player.prepare();
         if (!active || generation !== generationRef.current) {
-          capture.stop();
           return { status: "blocked" };
         }
-        captureRef.current = capture;
-      } catch {
-        // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
-        return { status: "blocked" };
-      }
+        if (!playbackReady) {
+          return { status: "blocked" };
+        }
 
-      // 3. Lecture et micro sont prêts : seule la WebSocket reste à ouvrir.
-      player.unlock();
-      apply({ type: "start", baselineId });
-      openSocket("start", generation);
-      return { status: "started" };
+        // 2. Le micro est acquis et le graphe de capture ouvert avant tout
+        //    socket : un refus ici ne crée ni Client Console ni Session.
+        const context = prepareCaptureContext();
+        let stream: MediaStream;
+        try {
+          stream = await acquireMicrophone();
+        } catch {
+          releaseCaptureContext(context);
+          return { status: "blocked" };
+        }
+        if (!active || generation !== generationRef.current) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          releaseCaptureContext(context);
+          return { status: "blocked" };
+        }
+
+        try {
+          const capture = await startCapture({
+            stream,
+            context,
+            onFrame: (pcm) => {
+              if (
+                generation !== generationRef.current ||
+                !socketReadyRef.current
+              ) {
+                return;
+              }
+              socketRef.current?.send(pcm);
+            },
+          });
+          if (!active || generation !== generationRef.current) {
+            capture.stop();
+            return { status: "blocked" };
+          }
+          captureRef.current = capture;
+        } catch {
+          // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
+          return { status: "blocked" };
+        }
+
+        // 3. Lecture et micro sont prêts : seule la WebSocket reste à ouvrir.
+        player.unlock();
+        apply({ type: "start", baselineId });
+        openSocket("start", generation);
+        return { status: "started" };
+      } finally {
+        document.removeEventListener("visibilitychange", abandonWhenHidden);
+      }
     },
     [
       active,
