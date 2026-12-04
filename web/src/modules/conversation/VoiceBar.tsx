@@ -14,25 +14,28 @@ export interface VoiceBarProps {
   onStop: () => void;
   onResume: () => void;
   /** Le navigateur retient le son ou le micro tant qu'aucun geste n'a eu lieu. */
-  soundBlocked: boolean;
+  needsGesture: boolean;
   /** Depuis un geste : débloque la lecture et la capture suspendues. */
-  onEnableSound: () => void;
+  onEnableAudio: () => void;
 }
 
 /**
  * Barre vocale : l'onde, l'état visible et une croix.
  *
  * Elle remplace entièrement la barre de saisie et la sourdine : pendant la
- * conversation, la croix est le seul contrôle, et l'état change sans voler le
- * focus. Une coupure affiche la tentative automatique, puis « Reprendre ».
+ * conversation, la croix et « Reprendre » sont les contrôles, et l'état change
+ * sans voler le focus. Quand le navigateur retient le son ou le micro faute de
+ * geste, une invite discrète « Activer le son » s'ajoute sans ton
+ * d'avertissement. Une coupure affiche la tentative automatique, puis
+ * « Reprendre ».
  */
 export function VoiceBar({
   state,
   getLevel,
   onStop,
   onResume,
-  soundBlocked,
-  onEnableSound,
+  needsGesture,
+  onEnableAudio,
 }: VoiceBarProps) {
   const phase = state.phase;
   const active = phase === "listening" || phase === "replying";
@@ -88,7 +91,7 @@ export function VoiceBar({
         </div>
       </div>
 
-      {soundBlocked ? (
+      {needsGesture ? (
         <div className="flex flex-wrap items-center gap-2">
           <p
             role="status"
@@ -97,7 +100,7 @@ export function VoiceBar({
           >
             Le navigateur attend un geste pour activer le son et le micro.
           </p>
-          <Button variant="secondary" size="sm" onClick={onEnableSound}>
+          <Button variant="secondary" size="sm" onClick={onEnableAudio}>
             Activer le son
           </Button>
         </div>

@@ -83,9 +83,9 @@ export interface VoiceConversation {
    * Vrai quand le navigateur retient la lecture ou le micro faute de geste.
    * La session tourne quand même ; un tap débloque le son et la capture.
    */
-  soundBlocked: boolean;
+  needsGesture: boolean;
   /** Depuis un geste : reprend la lecture et la capture suspendues. */
-  enableSound(): void;
+  enableAudio(): void;
 }
 
 const VoiceContext = createContext<VoiceConversation | null>(null);
@@ -112,7 +112,7 @@ export function VoiceProvider({
   children: ReactNode;
 }) {
   const [state, setState] = useState<VoiceState>(idleVoice);
-  const [soundBlocked, setSoundBlocked] = useState(false);
+  const [needsGesture, setNeedsGesture] = useState(false);
   const stateRef = useRef<VoiceState>(state);
   const socketRef = useRef<VoiceConnection | null>(null);
   const socketReadyRef = useRef(false);
@@ -173,7 +173,7 @@ export function VoiceProvider({
       player.stop();
       stopCapture();
       releasePrepared();
-      setSoundBlocked(false);
+      setNeedsGesture(false);
       apply(event);
     },
     [apply, clearReconnect, closeSocket, player, releasePrepared, stopCapture],
@@ -352,7 +352,7 @@ export function VoiceProvider({
     closeSocket();
     stopCapture();
     releasePrepared();
-    setSoundBlocked(false);
+    setNeedsGesture(false);
     const support = voiceSupport();
     if (!support.ok) {
       // Une tentative qui échoue avant le socket laisse la barre de saisie et
@@ -465,7 +465,7 @@ export function VoiceProvider({
       closeSocket();
       stopCapture();
       releasePrepared();
-      setSoundBlocked(false);
+      setNeedsGesture(false);
       const support = voiceSupport();
       if (!support.ok) {
         // Un navigateur incapable de voix garde l'avertissement existant : le
@@ -511,12 +511,18 @@ export function VoiceProvider({
           return { status: "blocked" };
         }
         const { capture, playbackReady } = prepared;
+        if (!capture.ready() && isIOSLike()) {
+          // iOS n'accorde pas le micro sans geste : un contexte suspendu là-bas
+          // n'est pas un simple manque de son, c'est un lancement impossible.
+          capture.stop();
+          return { status: "blocked" };
+        }
         captureRef.current = capture;
 
         // La session part même si la lecture est retenue : c'est le geste qui
         // la débloquera, sans redemander le micro ni rouvrir de WebSocket.
-        setSoundBlocked(!playbackReady || !capture.ready());
         player.unlock();
+        setNeedsGesture(!playbackReady || !capture.ready());
         apply({ type: "start", baselineId });
         openSocket("start", generation);
         started = true;
@@ -596,7 +602,7 @@ export function VoiceProvider({
    * `prepare` et `resume` sont bornés : un navigateur qui refuse encore laisse
    * le bandeau en place plutôt que de bloquer la promesse.
    */
-  const enableSound = useCallback(() => {
+  const enableAudio = useCallback(() => {
     const capture = captureRef.current;
     const generation = generationRef.current;
     void Promise.all([
@@ -605,27 +611,29 @@ export function VoiceProvider({
     ]).then(([playbackReady, captureReady]) => {
       // Une conversation terminée entre-temps ne doit pas rallumer l'invite.
       if (generation === generationRef.current) {
-        setSoundBlocked(!playbackReady || !captureReady);
+        setNeedsGesture(!playbackReady || !captureReady);
       }
     });
   }, [player]);
 
   // Le premier geste n'importe où sur la page suffit : l'utilisateur n'a pas à
-  // viser le bouton. Le bouton reste le chemin explicite et accessible.
+  // viser le bouton. Les écouteurs restent actifs tant que l'invite est là, pour
+  // qu'un essai encore refusé ne consomme pas le seul geste. Le bouton reste le
+  // chemin explicite et accessible.
   useEffect(() => {
-    if (!soundBlocked) {
+    if (!needsGesture) {
       return;
     }
     const onGesture = () => {
-      enableSound();
+      enableAudio();
     };
-    window.addEventListener("pointerdown", onGesture, { once: true });
-    window.addEventListener("keydown", onGesture, { once: true });
+    window.addEventListener("pointerdown", onGesture);
+    window.addEventListener("keydown", onGesture);
     return () => {
       window.removeEventListener("pointerdown", onGesture);
       window.removeEventListener("keydown", onGesture);
     };
-  }, [enableSound, soundBlocked]);
+  }, [enableAudio, needsGesture]);
 
   // Barge-in local : deux mesures hautes consécutives coupent la file de
   // lecture. Le serveur, lui, reçoit l'audio et laisse Gemini interrompre.
@@ -697,7 +705,7 @@ export function VoiceProvider({
     releasePrepared();
     bargeSamplesRef.current = 0;
     bargeStoppedRef.current = false;
-    setSoundBlocked(false);
+    setNeedsGesture(false);
     const reset = idleVoice();
     stateRef.current = reset;
     setState(reset);
@@ -720,16 +728,16 @@ export function VoiceProvider({
       dismiss,
       settle,
       getLevel,
-      soundBlocked,
-      enableSound,
+      needsGesture,
+      enableAudio,
     }),
     [
       dismiss,
-      enableSound,
+      enableAudio,
       getLevel,
       resume,
       settle,
-      soundBlocked,
+      needsGesture,
       start,
       startAutomatically,
       state,
@@ -758,6 +766,20 @@ function stopTracks(stream: MediaStream): void {
   for (const track of stream.getTracks()) {
     track.stop();
   }
+}
+
+/**
+ * iOS et iPadOS, où un contexte suspendu faute de geste ne se reprendra pas
+ * depuis le lancement automatique. iPadOS se présente comme un Mac tactile.
+ */
+function isIOSLike(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  if (/iPad|iPhone|iPod/.test(navigator.userAgent)) {
+    return true;
+  }
+  return navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
 }
 
 /**

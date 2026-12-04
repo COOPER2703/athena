@@ -10,6 +10,8 @@
  * Ce module touche au DOM : la machine à états, elle, reste pure (`voice.ts`).
  */
 
+import { resumeAudioContext } from "./audioContext";
+
 /** Code stable d'un échec de capture, traduit par `describeCode`. */
 export type CaptureFailureCode =
   | "microphone_denied"
@@ -291,7 +293,7 @@ export async function startCapture(
       // contexte muet sur les navigateurs qui suspendent à la création. Sans
       // geste, la promesse peut rester en suspens : on borne, la session
       // démarrera et le premier geste reprendra le contexte.
-      await resumeWithin(context, CONTEXT_RESUME_TIMEOUT_MS);
+      await resumeAudioContext(context, CONTEXT_RESUME_TIMEOUT_MS);
     }
 
     const source = context.createMediaStreamSource(stream);
@@ -342,10 +344,7 @@ export async function startCapture(
         return activeContext.state === "running";
       },
       async resume(): Promise<boolean> {
-        if (activeContext.state === "suspended") {
-          await activeContext.resume().catch(() => undefined);
-        }
-        return activeContext.state === "running";
+        return resumeAudioContext(activeContext, CONTEXT_RESUME_TIMEOUT_MS);
       },
       readLevel(): number | null {
         if (stopped || analyser === null || samples === null) {
@@ -395,36 +394,6 @@ export async function startCapture(
 function stopStream(stream: MediaStream): void {
   for (const track of stream.getTracks()) {
     track.stop();
-  }
-}
-
-/**
- * Reprend un contexte avec une borne, sans jamais lever.
- *
- * Un navigateur qui exige un geste peut laisser `resume()` en suspens : après
- * la borne, le contexte reste suspendu et `ready()` le dit.
- */
-async function resumeWithin(
-  context: AudioContext,
-  timeoutMs: number,
-): Promise<void> {
-  if (context.state !== "suspended") {
-    return;
-  }
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    await Promise.race([
-      context.resume(),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-      }),
-    ]);
-  } catch {
-    // Un refus laisse le contexte suspendu : le premier geste réessaiera.
-  } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
   }
 }
 

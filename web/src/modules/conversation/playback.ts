@@ -8,6 +8,7 @@
  */
 
 import { AUDIO_SAMPLE_RATE, pcm16ToFloat32 } from "./audio";
+import { resumeAudioContext } from "./audioContext";
 
 /** Contrat public du lecteur, identique pour le Tour et la Session vocale. */
 export interface AudioPlayback {
@@ -83,14 +84,7 @@ export function createAudioPlayback(
     if (current === null) {
       return false;
     }
-    if (current.state === "suspended") {
-      try {
-        await resumeWithin(current, timeoutMs);
-      } catch {
-        return false;
-      }
-    }
-    return current.state === "running";
+    return resumeAudioContext(current, timeoutMs);
   };
 
   const push = (pcm: Uint8Array) => {
@@ -158,30 +152,4 @@ function defaultContextFactory(): AudioContext | null {
     return null;
   }
   return new Constructor();
-}
-
-/**
- * Reprend un contexte, avec une borne facultative.
- *
- * Un navigateur qui exige un geste peut laisser `resume()` en suspens sans
- * jamais rejeter. La borne rend la main pour que l'appelant décide de
- * poursuivre ; le contexte reste alors suspendu et se reprendra plus tard.
- */
-function resumeWithin(context: AudioContext, timeoutMs: number): Promise<void> {
-  if (timeoutMs <= 0) {
-    return context.resume();
-  }
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(resolve, timeoutMs);
-    context.resume().then(
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      (reason: unknown) => {
-        clearTimeout(timer);
-        reject(reason);
-      },
-    );
-  });
 }

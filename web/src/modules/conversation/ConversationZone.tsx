@@ -357,8 +357,8 @@ export function ConversationZone() {
             getLevel={voice.getLevel}
             onStop={voice.stop}
             onResume={voice.resume}
-            soundBlocked={voice.soundBlocked}
-            onEnableSound={voice.enableSound}
+            needsGesture={voice.needsGesture}
+            onEnableAudio={voice.enableAudio}
           />
         ) : (
           <Composer

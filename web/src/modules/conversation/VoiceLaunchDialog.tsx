@@ -58,7 +58,7 @@ export function VoiceLaunchDialog({
         <p
           role="status"
           aria-live="polite"
-          className="mt-4 rounded-sm border border-border bg-surface-2 px-3 py-2 text-sm leading-relaxed text-muted"
+          className="mt-4 rounded-sm border border-warning-line bg-warning-soft px-3 py-2 text-sm leading-relaxed text-warning"
         >
           {status}
         </p>

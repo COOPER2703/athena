@@ -171,8 +171,9 @@ test("une lecture bloquée démarre la voix et propose d'activer le son", async 
     "le geste manquant doit être proposé sans ton d'avertissement",
   ).toBeVisible();
 
-  // Le premier clic débloque la lecture : l'invite disparaît, la session reste.
-  await enable.click();
+  // Un geste n'importe où sur la page débloque la lecture : l'invite disparaît
+  // sans viser le bouton, et la session reste.
+  await page.getByRole("heading", { name: "Conversation", level: 1 }).click();
   await expect(enable).toHaveCount(0);
   await expect(voiceBar).toBeVisible();
   expect(
