@@ -1,5 +1,5 @@
-import { Button } from "../../shared/ui/Button";
 import { Notice } from "../../shared/ui/Notice";
+import { VoiceLaunchBusy } from "./VoiceLaunchBusy";
 import { VoiceLaunchFallback } from "./VoiceLaunchFallback";
 import type { VoiceLaunchState } from "./useVoiceLaunch";
 
@@ -16,11 +16,14 @@ export function VoiceLaunchStatus({
   state,
   onDismiss,
   onSpeak,
+  onRetry,
 }: {
   state: VoiceLaunchState;
   onDismiss: () => void;
   /** Démarrage manuel ordinaire, geste à l'appui. */
   onSpeak: () => void;
+  /** Relit l'occupation puis démarre si Athena est libre. */
+  onRetry: () => void;
 }) {
   switch (state.phase) {
     case "preparing":
@@ -43,19 +46,7 @@ export function VoiceLaunchStatus({
         />
       );
     case "busy":
-      return (
-        <Notice tone="warning" title="Athena est occupée">
-          <p role="status">
-            Une Session ou un Tour est déjà en cours. La Conversation en texte
-            reste disponible.
-          </p>
-          <div className="mt-3">
-            <Button variant="ghost" size="sm" onClick={onDismiss}>
-              Fermer
-            </Button>
-          </div>
-        </Notice>
-      );
+      return <VoiceLaunchBusy onRetry={onRetry} onDismiss={onDismiss} />;
     default:
       return null;
   }

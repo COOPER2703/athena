@@ -1,9 +1,12 @@
 import type { Page } from "@playwright/test";
 
+import { E2E_SLOW_MESSAGE } from "./constants";
 import { expect, test } from "./fixtures";
 import {
   expectVoiceReady,
+  installMicrophoneProbe,
   installVoiceProbe,
+  microphoneCalls,
   signIn,
   traceReport,
   voiceProbe,
@@ -195,23 +198,34 @@ test("un navigateur sans voix affiche le refus existant, pas le repli", async ({
   ).toBe(0);
 });
 
-test("une Session d'un autre Client bloque sans WebSocket", async ({
+test("une Session d'un autre Client affiche l'occupation, puis Réessayer démarre la voix", async ({
   page,
   server,
 }) => {
+  await installMicrophoneProbe(page);
   const voiceTrace = watchVoice(page);
   await signIn(page, server);
   await server.occupySession();
 
   await page.goto(`${server.url}/conversation?voice=1`);
 
+  const busy = page.getByRole("dialog", { name: "Athena est occupée" });
   await expect(
-    page.getByRole("alert").filter({ hasText: "Athena est occupée" }).first(),
+    busy,
+    "une Session tenue par un autre Client doit ouvrir l'écran d'occupation",
   ).toBeVisible();
-  await page.waitForTimeout(500);
+  await expect(
+    busy.getByRole("button", { name: "Réessayer" }),
+    "« Réessayer » doit recevoir le focus",
+  ).toBeFocused();
+  await expect(page).toHaveURL(`${server.url}/conversation`);
   expect(
     voiceTrace.sockets.length,
     `une occupation ne doit pas ouvrir de WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+  expect(
+    await microphoneCalls(page),
+    "l'écran d'occupation ne doit pas demander le micro",
   ).toBe(0);
 
   const status = (await (
@@ -224,4 +238,113 @@ test("une Session d'un autre Client bloque sans WebSocket", async ({
     status.session?.console,
     "la Session du Client desktop ne doit pas être préemptée",
   ).toBe(false);
+
+  // --- Toujours occupée : « Réessayer » relit et laisse l'écran en place --
+  await busy.getByRole("button", { name: "Réessayer" }).click();
+  await page.waitForTimeout(300);
+  await expect(busy).toBeVisible();
+  expect(
+    voiceTrace.sockets.length,
+    `un réessai encore occupé ne doit pas ouvrir de WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+  expect(await microphoneCalls(page)).toBe(0);
+
+  // --- Libération : « Réessayer » lance le flux gestuel ------------------
+  await server.releaseSession();
+  await busy.getByRole("button", { name: "Réessayer" }).click();
+  await expect(busy).toHaveCount(0);
+
+  const voiceBar = page.getByRole("region", {
+    name: "Conversation vocale",
+  });
+  await expectVoiceReady(voiceBar, voiceTrace);
+  expect(
+    voiceTrace.sockets.length,
+    `un réessai libre doit ouvrir exactement une WebSocket vocale.\n${traceReport(voiceTrace)}`,
+  ).toBe(1);
+});
+
+test("l'écran d'occupation se referme et rend la Conversation en texte", async ({
+  page,
+  server,
+}) => {
+  const voiceTrace = watchVoice(page);
+  await signIn(page, server);
+  await server.occupySession();
+
+  await page.goto(`${server.url}/conversation?voice=1`);
+
+  const busy = page.getByRole("dialog", { name: "Athena est occupée" });
+  await expect(busy).toBeVisible();
+  await busy.getByRole("button", { name: "Continuer en texte" }).click();
+  await expect(busy).toHaveCount(0);
+  await expect(page.getByLabel("Message")).toBeVisible();
+  expect(
+    voiceTrace.sockets.length,
+    `revenir au texte ne doit ouvrir aucune WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+});
+
+test("un Tour texte en cours bloque le lancement, puis Réessayer démarre la voix", async ({
+  page,
+  server,
+}) => {
+  await signIn(page, server);
+
+  // Le Tour lent vit dans son onglet : l'ouverture du lien dans un second
+  // onglet n'interrompt pas la réponse en cours.
+  await page.getByLabel("Message").fill(E2E_SLOW_MESSAGE);
+  await page.getByRole("button", { name: "Envoyer" }).click();
+  await expect(page.getByRole("button", { name: "Interrompre" })).toBeVisible();
+
+  const other = await page.context().newPage();
+  await installMicrophoneProbe(other);
+  const voiceTrace = watchVoice(other);
+  await other.goto(`${server.url}/conversation?voice=1`);
+
+  const busy = other.getByRole("dialog", { name: "Athena est occupée" });
+  await expect(
+    busy,
+    "un Tour en cours doit ouvrir l'écran d'occupation",
+  ).toBeVisible();
+  expect(
+    voiceTrace.sockets.length,
+    `un Tour en cours ne doit pas ouvrir de WebSocket.\n${traceReport(voiceTrace)}`,
+  ).toBe(0);
+  expect(
+    await microphoneCalls(other),
+    "un Tour en cours ne doit pas demander le micro",
+  ).toBe(0);
+
+  const during = (await (
+    await other.request.get(`${server.url}/api/status`)
+  ).json()) as { session?: { state?: string; console?: boolean } };
+  expect(during.session?.state).not.toBe("Idle");
+  expect(during.session?.console).toBe(false);
+
+  // --- Le Tour se termine, l'occupation disparaît -----------------------
+  await page.getByRole("button", { name: "Interrompre" }).click();
+  await expect(page.getByText("Tour interrompu")).toBeVisible();
+  await expect
+    .poll(async () => {
+      const response = await other.request.get(`${server.url}/api/status`);
+      const snapshot = (await response.json()) as {
+        session: { state: string };
+      };
+      return snapshot.session.state;
+    })
+    .toBe("Idle");
+
+  await busy.getByRole("button", { name: "Réessayer" }).click();
+  await expect(busy).toHaveCount(0);
+
+  const voiceBar = other.getByRole("region", {
+    name: "Conversation vocale",
+  });
+  await expectVoiceReady(voiceBar, voiceTrace);
+  expect(
+    voiceTrace.sockets.length,
+    `un réessai après le Tour doit ouvrir une WebSocket vocale.\n${traceReport(voiceTrace)}`,
+  ).toBe(1);
+  expect(await microphoneCalls(other)).toBeGreaterThan(0);
 });
