@@ -50,6 +50,77 @@ export interface VoiceCaptureOptions {
    * permission asynchrone ; le préparer au tap garde le geste valable.
    */
   context?: AudioContext | null;
+  /**
+   * Flux micro déjà acquis, par exemple par la vérification préalable d'un
+   * Lancement vocal. Fourni, il évite une seconde demande de permission ; la
+   * capture en devient propriétaire et le coupe avec `stop()` ou en cas
+   * d'échec.
+   */
+  stream?: MediaStream | null;
+}
+
+/** Délai maximal accordé à `getUserMedia` pour rendre la main. */
+export const MICROPHONE_TIMEOUT_MS = 10_000;
+
+const MICROPHONE_CONSTRAINTS: MediaStreamConstraints = {
+  audio: {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+  },
+};
+
+/**
+ * Acquiert le micro **avant** l'ouverture de la WebSocket vocale.
+ *
+ * L'attente est bornée : un navigateur qui ne répond jamais ne doit pas laisser
+ * le Lancement vocal en préparation éternelle. Un flux qui arrive après le
+ * délai est coupé aussitôt, pour ne pas laisser une piste ouverte.
+ */
+export async function acquireMicrophone(
+  timeoutMs: number = MICROPHONE_TIMEOUT_MS,
+): Promise<MediaStream> {
+  if (
+    typeof navigator === "undefined" ||
+    navigator.mediaDevices === undefined ||
+    typeof navigator.mediaDevices.getUserMedia !== "function"
+  ) {
+    throw new CaptureError("voice_unsupported");
+  }
+
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const request = navigator.mediaDevices.getUserMedia(MICROPHONE_CONSTRAINTS);
+  // Un flux rendu trop tard ne doit pas rester capté en arrière-plan.
+  void request
+    .then((stream) => {
+      if (timedOut) {
+        stopStream(stream);
+      }
+    })
+    .catch(() => undefined);
+
+  try {
+    return await Promise.race([
+      request,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new CaptureError("microphone_unavailable"));
+        }, timeoutMs);
+      }),
+    ]);
+  } catch (reason) {
+    if (reason instanceof CaptureError) {
+      throw reason;
+    }
+    throw new CaptureError(getUserMediaFailure(reason));
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /**
@@ -127,19 +198,20 @@ export async function startCapture(
     throw new CaptureError("voice_unsupported");
   }
 
+  const providedStream = options.stream ?? null;
   let stream: MediaStream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-      },
-    });
-  } catch (reason) {
-    releaseCaptureContext(provided);
-    throw new CaptureError(getUserMediaFailure(reason));
+  if (providedStream !== null) {
+    stream = providedStream;
+  } else {
+    try {
+      stream = await acquireMicrophone();
+    } catch (reason) {
+      releaseCaptureContext(provided);
+      if (reason instanceof CaptureError) {
+        throw reason;
+      }
+      throw new CaptureError(getUserMediaFailure(reason));
+    }
   }
 
   let context: AudioContext | null = provided;
@@ -149,9 +221,7 @@ export async function startCapture(
       return;
     }
     streamEnded = true;
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
+    stopStream(stream);
   };
 
   try {
@@ -260,6 +330,13 @@ export async function startCapture(
       throw reason;
     }
     throw new CaptureError("audio_worklet_failed");
+  }
+}
+
+/** Coupe toutes les pistes d'un flux sans supposer qu'il en possède. */
+function stopStream(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
+    track.stop();
   }
 }
 

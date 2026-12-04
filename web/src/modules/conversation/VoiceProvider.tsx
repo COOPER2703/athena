@@ -12,11 +12,13 @@ import {
 import { describeCode } from "../../api/errors";
 import { connectVoice, type VoiceConnection } from "../../api/voice";
 import {
+  acquireMicrophone,
   CaptureError,
   prepareCaptureContext,
   releaseCaptureContext,
   startCapture,
   voiceSupport,
+  type CaptureFailureCode,
   type VoiceCapture,
 } from "./capture";
 import { useAudioPlayer } from "./useAudioPlayer";
@@ -29,6 +31,14 @@ import {
   type VoiceState,
 } from "./voice";
 
+/** Résultat d'un démarrage automatique, sans geste de l'utilisateur. */
+export type AutomaticVoiceStart =
+  | { status: "started" }
+  /** Lecture ou micro indisponible : rien n'a été créé, le repli peut agir. */
+  | { status: "blocked" }
+  /** Navigateur non supporté ou contexte non sûr : le refus existant est affiché. */
+  | { status: "unsupported"; code: CaptureFailureCode };
+
 /** Ce que la coquille et la Conversation consomment de la voix. */
 export interface VoiceConversation {
   state: VoiceState;
@@ -38,6 +48,12 @@ export interface VoiceConversation {
    * sert pour ne pas confondre une parole ancienne avec un mot en direct.
    */
   start(baselineId: number): void;
+  /**
+   * Démarre sans geste : vérifie la lecture, acquiert le micro et ouvre le
+   * graphe de capture **avant** toute WebSocket. Un échec ne crée aucun Client
+   * Console ni Session ; le repli gestuel garde la main.
+   */
+  startAutomatically(baselineId: number): Promise<AutomaticVoiceStart>;
   /** La croix termine et rend la barre de saisie. */
   stop(): void;
   /** « Reprendre » après une coupure, avec le micro déjà ouvert. */
@@ -181,10 +197,20 @@ export function VoiceProvider({
   );
 
   const openSocket = useCallback(
-    (mode: "start" | "reconnect") => {
+    (mode: "start" | "reconnect", preparedGeneration?: number) => {
       clearReconnect();
-      closeSocket();
-      const generation = generationRef.current;
+      let generation: number;
+      if (preparedGeneration === undefined) {
+        closeSocket();
+        generation = generationRef.current;
+      } else {
+        // Le Lancement vocal a déjà préparé micro et capture sous cette
+        // génération : la conserver, sinon les trames seraient ignorées.
+        if (preparedGeneration !== generationRef.current) {
+          return;
+        }
+        generation = preparedGeneration;
+      }
 
       const connection = connectVoice({
         onReady: () => {
@@ -333,6 +359,103 @@ export function VoiceProvider({
     stopCapture,
   ]);
 
+  const startAutomatically = useCallback(
+    async (baselineId: number): Promise<AutomaticVoiceStart> => {
+      if (!active || voiceBarVisible(stateRef.current.phase)) {
+        return { status: "blocked" };
+      }
+      // Un départ neuf repart d'un micro propre, exactement comme le tap.
+      clearReconnect();
+      closeSocket();
+      stopCapture();
+      releasePrepared();
+      const support = voiceSupport();
+      if (!support.ok) {
+        // Un navigateur incapable de voix garde l'avertissement existant : le
+        // repli gestuel ne pourrait pas le corriger.
+        apply({ type: "start", baselineId });
+        finish({
+          type: "refused",
+          code: support.code,
+          message: describeCode(support.code),
+        });
+        return { status: "unsupported", code: support.code };
+      }
+
+      // Cette génération couvre la préparation **et** la WebSocket qui suivra :
+      // une trame du micro n'est envoyée qu'après `ready`.
+      const generation = generationRef.current;
+
+      // 1. La lecture doit réellement pouvoir tourner, sans geste.
+      const playbackReady = await player.prepare();
+      if (!active || generation !== generationRef.current) {
+        return { status: "blocked" };
+      }
+      if (!playbackReady) {
+        return { status: "blocked" };
+      }
+
+      // 2. Le micro est acquis et le graphe de capture ouvert avant tout
+      //    socket : un refus ici ne crée ni Client Console ni Session.
+      const context = prepareCaptureContext();
+      let stream: MediaStream;
+      try {
+        stream = await acquireMicrophone();
+      } catch {
+        releaseCaptureContext(context);
+        return { status: "blocked" };
+      }
+      if (!active || generation !== generationRef.current) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        releaseCaptureContext(context);
+        return { status: "blocked" };
+      }
+
+      try {
+        const capture = await startCapture({
+          stream,
+          context,
+          onFrame: (pcm) => {
+            if (
+              generation !== generationRef.current ||
+              !socketReadyRef.current
+            ) {
+              return;
+            }
+            socketRef.current?.send(pcm);
+          },
+        });
+        if (!active || generation !== generationRef.current) {
+          capture.stop();
+          return { status: "blocked" };
+        }
+        captureRef.current = capture;
+      } catch {
+        // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
+        return { status: "blocked" };
+      }
+
+      // 3. Lecture et micro sont prêts : seule la WebSocket reste à ouvrir.
+      player.unlock();
+      apply({ type: "start", baselineId });
+      openSocket("start", generation);
+      return { status: "started" };
+    },
+    [
+      active,
+      apply,
+      clearReconnect,
+      closeSocket,
+      finish,
+      openSocket,
+      player,
+      releasePrepared,
+      stopCapture,
+    ],
+  );
+
   const resume = useCallback(() => {
     if (!active || stateRef.current.phase !== "interrupted") {
       return;
@@ -462,8 +585,26 @@ export function VoiceProvider({
   ]);
 
   const value = useMemo<VoiceConversation>(
-    () => ({ state, start, stop, resume, dismiss, settle, getLevel }),
-    [dismiss, getLevel, resume, settle, start, state, stop],
+    () => ({
+      state,
+      start,
+      startAutomatically,
+      stop,
+      resume,
+      dismiss,
+      settle,
+      getLevel,
+    }),
+    [
+      dismiss,
+      getLevel,
+      resume,
+      settle,
+      start,
+      startAutomatically,
+      state,
+      stop,
+    ],
   );
 
   return (
