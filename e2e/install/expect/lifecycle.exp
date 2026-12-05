@@ -1,0 +1,39 @@
+#!/usr/bin/expect -f
+#
+# Pilote la vraie désinstallation (#223) : `install.sh --uninstall` sur un pty,
+# comme un utilisateur devant un terminal. Aucune invite n'est envoyée : la
+# désinstallation ne doit rien demander, seulement annoncer ses étapes.
+#
+# Usage : lifecycle.exp [log]
+# Sortie : 0 si install.sh --uninstall rend 0, sinon son code (ou 1 sur délai).
+
+set timeout 1800
+
+if {[llength $argv] >= 1} {
+    set logfile [lindex $argv 0]
+} else {
+    set logfile ""
+}
+if {$logfile ne ""} {
+    log_file -a $logfile
+}
+
+spawn bash /work/install.sh --uninstall
+
+expect {
+    eof {}
+    timeout {
+        puts stderr "ECHEC : install.sh --uninstall n'a pas terminé dans le délai imparti."
+        exit 1
+    }
+}
+
+set result [wait]
+set code [lindex $result 3]
+
+if {$code != 0} {
+    puts stderr "ECHEC : install.sh --uninstall a rendu le code $code."
+    exit $code
+}
+
+exit 0

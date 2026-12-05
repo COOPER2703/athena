@@ -13,6 +13,10 @@
 #     graphique (unité non démarrée) ;
 #   * mode --headless (#222) : instance neuve, clé Gemini invalide (code 3),
 #     puis clé effective par drop-in, Jeton forgé, client connecté.
+#   * cycle de vie (#223), relancé en mode `lifecycle` après le test de boot :
+#     --uninstall conserve l'état et retire programme/unités, réinstallation
+#     de la même archive sans nouvelle Installation, --purge refusée (rien)
+#     puis confirmée (tout effacé, Compte système absent).
 #
 # Le redémarrage du conteneur (boot) est piloté par run.py.
 
@@ -30,6 +34,16 @@ readonly CLIENT_LOG_NOGUI="/tmp/client-nogui.log"
 readonly CONSOLE_LOG="/tmp/console.log"
 readonly HEADLESS_LOG="/tmp/headless-invalid.log"
 readonly HEADLESS_LOG_COMPLETE="/tmp/headless-complete.log"
+readonly LIFECYCLE_EXPECT_SCRIPT="/work/expect/lifecycle.exp"
+readonly PURGE_EXPECT_SCRIPT="/work/expect/purge.exp"
+readonly LIFECYCLE_LOG="/tmp/lifecycle-uninstall.log"
+readonly REINSTALL_LOG="/tmp/lifecycle-reinstall.log"
+readonly PURGE_WRONG_LOG="/tmp/purge-wrong.log"
+readonly PURGE_LOG="/tmp/purge.log"
+
+# `all` exécute l'installation et ses modes ; `lifecycle` (relancé par run.py
+# après le test de boot) exécute uniquement le cycle de vie.
+readonly SCENARIO_MODE="${1:-all}"
 
 fail() {
     printf 'ECHEC : %s\n' "$*" >&2
@@ -410,6 +424,106 @@ run_headless_scenarios() {
     assert_loopback
 }
 
+# --- Cycle de vie (#223) --------------------------------------------------
+
+assert_path_absent() {
+    local path="$1"
+    local moment="$2"
+    [[ ! -e "$path" ]] || fail "$path devrait être absent après ${moment}."
+}
+
+assert_path_present() {
+    local path="$1"
+    local moment="$2"
+    [[ -e "$path" ]] || fail "$path devrait subsister après ${moment}."
+}
+
+run_lifecycle_scenarios() {
+    local state master_before config unit_dir
+
+    start_user_manager
+
+    # Point de départ : l'Installation applicative du scénario --headless (b).
+    assert_active
+    assert_health
+    assert_setup_required_false
+    [[ -f /var/lib/athena/master.key ]] || fail "clé maître absente avant le cycle de vie."
+    master_before="$(tr -d '[:space:]' </var/lib/athena/master.key)"
+    config="/home/tester/.config/athena/client.json"
+    [[ -f "$config" ]] || fail "fichier de couplage absent avant le cycle de vie : $config."
+    unit_dir="/home/tester/.config/systemd/user"
+    [[ -f "$unit_dir/athena-client.service" ]] \
+        || fail "unité client absente avant le cycle de vie."
+
+    log "cycle de vie : --uninstall retire programme et unités, conserve l'état"
+    as_tester env DISPLAY=:0 expect -f "$LIFECYCLE_EXPECT_SCRIPT" "$LIFECYCLE_LOG" \
+        || fail "install.sh --uninstall a échoué."
+    grep -q "désinstallation terminée" "$LIFECYCLE_LOG" \
+        || fail "le récapitulatif de désinstallation est absent."
+    grep -q "/var/lib/athena" "$LIFECYCLE_LOG" \
+        || fail "le message de --uninstall ne liste pas l'état conservé."
+
+    assert_path_absent /etc/systemd/system/athena.service "--uninstall"
+    assert_path_absent /opt/athena "--uninstall"
+    assert_path_absent /etc/athena "--uninstall"
+    assert_path_absent /var/cache/athena "--uninstall"
+    assert_path_absent "$unit_dir/athena-client.service" "--uninstall"
+    assert_path_absent \
+        "$unit_dir/graphical-session.target.wants/athena-client.service" "--uninstall"
+
+    assert_path_present /var/lib/athena "--uninstall"
+    assert_path_present /var/log/athena "--uninstall"
+    assert_path_present "$config" "--uninstall"
+    getent passwd athena >/dev/null 2>&1 \
+        || fail "le Compte système athena doit être conservé par --uninstall."
+    [[ "$(tr -d '[:space:]' </var/lib/athena/master.key)" == "$master_before" ]] \
+        || fail "la clé maître a changé pendant --uninstall."
+    state="$(systemctl is-active athena 2>/dev/null || true)"
+    [[ "$state" != "active" ]] || fail "athena doit être arrêté après --uninstall."
+
+    log "cycle de vie : réinstallation de la même archive sans nouvelle Installation"
+    if ! runuser -u tester -- expect -f "$EXPECT_SCRIPT" "$ARCHIVE" "$REINSTALL_LOG"; then
+        fail "la réinstallation après --uninstall a échoué."
+    fi
+    assert_active
+    assert_health
+    assert_setup_required_false
+    if grep -q "rien à réinstaller" "$REINSTALL_LOG"; then
+        fail "la réinstallation après --uninstall ne devait pas être un no-op."
+    fi
+    [[ "$(tr -d '[:space:]' </var/lib/athena/master.key)" == "$master_before" ]] \
+        || fail "la réinstallation a changé la clé maître (l'état n'a pas été retrouvé)."
+
+    log "cycle de vie : --purge refusée ne modifie rien"
+    as_tester env DISPLAY=:0 expect -f "$PURGE_EXPECT_SCRIPT" wrong 1 "$PURGE_WRONG_LOG" \
+        || fail "une purge non confirmée devait rendre le code 1."
+    grep -qi "annulée" "$PURGE_WRONG_LOG" \
+        || fail "le refus de purge n'est pas lisible."
+    assert_active
+    assert_health
+    assert_path_present /opt/athena "une purge refusée"
+    assert_path_present /var/lib/athena "une purge refusée"
+    getent passwd athena >/dev/null 2>&1 \
+        || fail "une purge refusée ne doit pas supprimer le Compte système."
+
+    log "cycle de vie : --purge confirmée efface tout"
+    as_tester env DISPLAY=:0 expect -f "$PURGE_EXPECT_SCRIPT" confirm 0 "$PURGE_LOG" \
+        || fail "la purge confirmée a échoué."
+    grep -q "purge terminée" "$PURGE_LOG" || fail "le message de purge est absent."
+
+    assert_path_absent /var/lib/athena "--purge"
+    assert_path_absent /var/log/athena "--purge"
+    assert_path_absent /opt/athena "--purge"
+    assert_path_absent /etc/athena "--purge"
+    assert_path_absent /var/cache/athena "--purge"
+    assert_path_absent /home/tester/.config/athena "--purge"
+    if getent passwd athena >/dev/null 2>&1; then
+        fail "le Compte système athena devrait être supprimé par --purge."
+    fi
+    state="$(systemctl is-active athena 2>/dev/null || true)"
+    [[ "$state" != "active" ]] || fail "athena doit être arrêté après --purge."
+}
+
 # --- Préparation ----------------------------------------------------------
 
 [[ -f "$ARCHIVE" ]] || fail "archive absente : $ARCHIVE (lancez run.py --archive …)."
@@ -417,6 +531,8 @@ run_headless_scenarios() {
 [[ -f "$CLIENT_EXPECT_SCRIPT" ]] || fail "script expect absent : $CLIENT_EXPECT_SCRIPT."
 [[ -f "$CONSOLE_EXPECT_SCRIPT" ]] || fail "script expect absent : $CONSOLE_EXPECT_SCRIPT."
 [[ -f "$HEADLESS_EXPECT_SCRIPT" ]] || fail "script expect absent : $HEADLESS_EXPECT_SCRIPT."
+[[ -f "$LIFECYCLE_EXPECT_SCRIPT" ]] || fail "script expect absent : $LIFECYCLE_EXPECT_SCRIPT."
+[[ -f "$PURGE_EXPECT_SCRIPT" ]] || fail "script expect absent : $PURGE_EXPECT_SCRIPT."
 
 log "préparation de /work"
 mkdir -p /work
@@ -440,6 +556,14 @@ chmod 0755 /usr/local/bin/xdg-open
 : >/tmp/opened-urls
 chmod 0666 /tmp/opened-urls
 rm -f /tmp/console-waiting /tmp/opened-urls.early
+
+# Le cycle de vie est relancé séparément par run.py après le test de
+# redémarrage : purger ici supprimerait le service que ce test doit retrouver.
+if [[ "$SCENARIO_MODE" == "lifecycle" ]]; then
+    run_lifecycle_scenarios
+    log "OK : cycle de vie --uninstall, réinstallation et --purge vérifiés"
+    exit 0
+fi
 
 # --- Refus avant toute écriture ------------------------------------------
 
@@ -609,4 +733,4 @@ distro_id="inconnue"
 if [[ -r /etc/os-release ]]; then
     distro_id="$(. /etc/os-release && printf '%s' "${ID:-inconnue}")"
 fi
-log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence, client et --headless vérifiés"
+log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence, client et --headless vérifiés (cycle de vie relancé après le boot)"

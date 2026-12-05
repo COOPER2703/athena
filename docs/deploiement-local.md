@@ -4,9 +4,8 @@ Ce document est le contrat du **Déploiement local** : installer Athena sur un p
 personnel, sans conteneur, avec systemd. Il est le miroir de `docs/deploiement.md` pour
 l'Image Docker, qui reste le chemin du VPS.
 
-La décision est fixée par l'ADR-0028. Les sections marquées « à remplir » appartiennent aux
-tickets suivants ; elles sont laissées vides ici pour que ce document ne devine pas leur
-contenu.
+La décision est fixée par l'ADR-0028. Les sections sont remplies par les tickets #218 à
+#223 ; la matrice Arch et les déclencheurs CI du harnais relèvent de #224.
 
 Cible v1 : Linux x86_64 avec systemd — Arch, Debian 13 et Ubuntu 24.04. Aucun support
 d'aarch64 ni d'une distribution sans systemd.
@@ -537,8 +536,112 @@ micro réel, ni la Veille, ni le couplage audio. À faire une fois sur le poste
 
 ## 6. Cycle de vie
 
-> À remplir par #223 : ré-run idempotent, mise à jour et bascule de `current`, `--uninstall`,
-> `--purge`, sauvegarde de l'état et de `master.key`, codes de sortie.
+Athena ne se met jamais à jour tout seul. Le cycle de vie tient dans trois gestes :
+relancer `install.sh` pour mettre à jour, `--uninstall` pour retirer le programme en
+conservant les données, `--purge` pour tout effacer après une confirmation explicite.
+
+### Mise à jour
+
+Une nouvelle `--version` (ou une autre archive `--archive`) installe la version dans
+`/opt/athena/releases/<version>/`, puis bascule le lien `/opt/athena/current` vers elle :
+
+```sh
+curl -fsSL https://github.com/COOPER2703/athena/releases/latest/download/install.sh \
+  | bash -s -- --version v0.2.0
+```
+
+- la copie se fait dans un répertoire de staging, le `venv` et le wheelhouse sont
+  installés dans `releases/<version>`, puis `/opt/athena/current` bascule atomiquement
+  (`ln` temporaire + `mv -Tf`) : un échec avant la bascule laisse l'ancienne version
+  active et intacte, et une version identique déjà présente est mise de côté puis
+  restaurée si le `venv` échoue ;
+- `systemctl daemon-reload` puis `systemctl restart athena` chargent la nouvelle version ;
+- l'**ancienne version reste dans `releases/`** pour un retour manuel ;
+- `/var/lib/athena` (bases, `master.key`, `plugins.json`), `/var/log/athena`, le Compte
+  système et `/etc/athena/athena.env` ne bougent pas : aucune nouvelle Installation
+  applicative n'est demandée ;
+- relancer avec la **même version active** est un no-op : le script vérifie la santé,
+  répare le client manquant et s'arrête sans réextraire l'archive.
+
+`/opt/athena/models` est partagé entre versions : le cache d'embedding n'est copié qu'une
+fois.
+
+### Retour arrière manuel
+
+L'ancienne version est conservée. Pour revenir en arrière :
+
+```sh
+sudo ln -sfn /opt/athena/releases/<ancienne-version> /opt/athena/current.tmp
+sudo mv -Tf /opt/athena/current.tmp /opt/athena/current
+sudo systemctl restart athena
+```
+
+Un `install.sh --version <ancienne-version>` refait la même bascule de façon guidée.
+
+### Désinstallation `--uninstall`
+
+```sh
+curl -fsSL https://github.com/COOPER2703/athena/releases/latest/download/install.sh \
+  | bash -s -- --uninstall
+```
+
+`--uninstall` s'exécute **avant** les pré-vérifications de distribution, de ports et
+d'espace disque : une machine déjà démontée peut encore être nettoyée. Chaque étape
+privilégiée est annoncée ; la commande est idempotente.
+
+Elle arrête et désactive `athena.service` (s'il existe) et `athena-client.service` dans le
+gestionnaire `systemd --user` de l'utilisateur courant, retire
+`/etc/systemd/system/athena.service` (et ses drop-ins), `~/.config/systemd/user/athena-client.service`
+(et son lien `.wants`), `/opt/athena` (toutes les releases, modèles compris), `/etc/athena`
+et `/var/cache/athena`, puis recharge systemd.
+
+**Conservé volontairement :**
+
+| Élément | Raison |
+| --- | --- |
+| `/var/lib/athena` | bases, `settings.db`, `master.key`, `plugins.json` : l'état et les Secrets. |
+| `/var/log/athena` | journaux de diagnostic. |
+| Compte et groupe système `athena` | réutilisés à la réinstallation. |
+| `~/.config/athena/client.json` | couplage du client local (URL, Jeton s'il y en a un). |
+
+Une réinstallation ultérieure retrouve ces données : `setup_required` reste `false`, le
+Compte et la clé maître existent déjà, et l'Installation applicative n'est pas rejouée.
+
+### Purge `--purge`
+
+```sh
+curl -fsSL https://github.com/COOPER2703/athena/releases/latest/download/install.sh \
+  | bash -s -- --purge
+```
+
+La purge est irréversible et demande une confirmation **tapée en toutes lettres sur
+`/dev/tty`** :
+
+```
+Tapez PURGE en toutes lettres pour confirmer :
+```
+
+- une réponse différente (ou vide) affiche un message, **ne modifie rien** et sort en
+  **code 1** ; c'est un refus explicite, pas un échec d'installation ;
+- la réponse exacte `PURGE` enchaîne `--uninstall`, puis supprime `/var/lib/athena`,
+  `/var/log/athena`, `/var/cache/athena`, le Compte et le groupe système `athena`
+  (`userdel`, `groupdel`) et `~/.config/athena` ;
+- la commande est idempotente : les éléments déjà absents sont ignorés.
+
+Comme `--uninstall`, `--purge` ne demande ni distribution reconnue, ni ports libres, ni
+espace disque : elle nettoie une machine déjà démontée.
+
+### Codes de sortie du cycle de vie
+
+| Code | Signification |
+| --- | --- |
+| `0` | mise à jour, désinstallation ou purge réussie. |
+| `1` | purge refusée : la confirmation tapée n'était pas `PURGE`, rien n'a été modifié. |
+| `2` | échec pendant la suppression (étape privilégiée), après annonce de l'étape. |
+
+La sauvegarde de `/var/lib/athena` et de `master.key` reste la même qu'en section 2 :
+arrêter le service, puis copier l'arborescence entière. `--uninstall` la rend possible
+sans perdre l'état ; `--purge` la rend définitive.
 
 ## 7. Dépannage
 
@@ -590,10 +693,12 @@ changer de version, relancer `install.sh --version <tag>` (la bascule de
 
 Le harnais `e2e/install/` installe l'archive réelle dans un conteneur systemd
 jetable, **Debian 13 ou Arch**, et vérifie le service, les ports loopback, les
-fichiers, le client et le mode `--headless` (clé Gemini refusée en code 3,
-Installation complète avec Jeton et client connecté). Les deux distributions
-passent les mêmes assertions ; un échec nomme sa distribution. La référence
-complète (scénarios, options, déclencheurs CI) est `e2e/install/README.md`.
+fichiers, le client, le mode `--headless` (clé Gemini refusée en code 3,
+Installation complète avec Jeton et client connecté) et le cycle de vie
+(`--uninstall` qui conserve l'état, réinstallation sans nouvelle Installation,
+`--purge` refusée puis confirmée). Les deux distributions passent les mêmes
+assertions ; un échec nomme sa distribution. La référence complète (scénarios,
+options, déclencheurs CI) est `e2e/install/README.md`.
 
 ```sh
 # Une distribution
