@@ -139,7 +139,7 @@ RUN set -eux; \
     pyaudio_wheel="$(ls /out/wheelhouse/[Pp]y[Aa]udio-*.whl 2>/dev/null | head -n1 || true)"; \
     test -n "$pyaudio_wheel"; \
     case "$(basename "$pyaudio_wheel")" in \
-        *-manylinux_2_28_x86_64.whl) ;; \
+        *manylinux_2_28_x86_64.whl) ;; \
         *) \
             "$auditwheel_bin" repair --plat manylinux_2_28_x86_64 \
                 --exclude libportaudio.so.2 \
@@ -147,11 +147,11 @@ RUN set -eux; \
             rm -f -- "$pyaudio_wheel"; \
             ;; \
     esac; \
-    pyaudio_wheel="$(ls /out/wheelhouse/[Pp]y[Aa]udio-*-manylinux_2_28_x86_64.whl 2>/dev/null | head -n1 || true)"; \
+    pyaudio_wheel="$(ls /out/wheelhouse/[Pp]y[Aa]udio-*manylinux_2_28_x86_64.whl 2>/dev/null | head -n1 || true)"; \
     test -n "$pyaudio_wheel"; \
     "$auditwheel_bin" show "$pyaudio_wheel"; \
     case "$(basename "$pyaudio_wheel")" in \
-        *-manylinux_2_28_x86_64.whl) ;; \
+        *manylinux_2_28_x86_64.whl) ;; \
         *) echo "PyAudio n'est pas tagué manylinux_2_28_x86_64" >&2; exit 1 ;; \
     esac; \
     # Le lock épingle openWakeWord par URL Git (aucun wheel cp312 sur PyPI).
