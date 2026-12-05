@@ -88,7 +88,7 @@ FROM quay.io/pypa/manylinux_2_28_x86_64 AS wheelhouse
 # `git` sert uniquement à récupérer openWakeWord (dépendance par URL Git du
 # projet), jamais sur l'hôte.
 RUN dnf install -y epel-release \
- && dnf install -y portaudio-devel pkgconf-pkg-config git \
+ && dnf install -y portaudio-devel pkgconf-pkg-config git curl \
  && dnf clean all
 
 COPY --from=requirements /out/requirements.txt /tmp/requirements.txt
@@ -108,17 +108,20 @@ RUN set -eux; \
     python_bin=/opt/python/cp312-cp312/bin/python; \
     torch_version="$(sed -nE 's/^torch==([^ ;]+).*/\1/p' /tmp/requirements.txt | head -n1)"; \
     test -n "$torch_version"; \
-    sed -E '/^(nvidia|cuda|triton|torch)[-=_]/d' /tmp/requirements.txt > /tmp/requirements-cpu.txt; \
+    # `backports-strenum` est déclaré par ai-edge-litert avec un
+    # `Requires-Python < 3.11` ; pip refuse même de le télécharger depuis
+    # l'index sur 3.12. Le wheel est purement Python et le lock le retient pour
+    # Linux : on le récupère par son URL figée (hash dans uv.lock) et on
+    # l'installe localement avec `--ignore-requires-python`.
+    backports_url="https://files.pythonhosted.org/packages/d6/50/56cf20e2ee5127b603b81d5a69580a1a325083e2b921aa8f067da83927c0/backports_strenum-1.3.1-py3-none-any.whl"; \
+    sed -E '/^(nvidia|cuda|triton|torch|backports-strenum)[-=_]/d' /tmp/requirements.txt > /tmp/requirements-cpu.txt; \
     mkdir -p /out/wheelhouse; \
+    curl -fsSL --retry 3 -o /out/wheelhouse/backports_strenum-1.3.1-py3-none-any.whl "$backports_url"; \
     "$python_bin" -m pip download \
         --no-deps --only-binary=:all: \
         --dest /out/wheelhouse \
         --index-url https://download.pytorch.org/whl/cpu \
         "torch==${torch_version}+cpu"; \
-    # `backports-strenum` est déclaré par ai-edge-litert avec un
-    # `Requires-Python < 3.11`, mais le lock l'inclut sur Linux et le wheel,
-    # purement Python, fonctionne en 3.12. pip refuse pourtant de l'installer :
-    # l'option ci-dessous l'accepte, dans ce wheelhouse figé et hors ligne.
     "$python_bin" -m pip wheel \
         --no-deps \
         --ignore-requires-python \
