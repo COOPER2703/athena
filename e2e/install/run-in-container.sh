@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Scénarios exécutés DANS le conteneur systemd Debian (#219/#220).
+# Scénarios exécutés DANS le conteneur systemd Debian ou Arch (#219/#220/#224).
 #
 # `run.py` copie l'archive réelle et ce script dans /work, puis lance :
 #   * refus root, port occupé, distribution inconnue (avant toute écriture) ;
@@ -67,7 +67,15 @@ assert_spa() {
 }
 
 assert_paths() {
-    local dir owner link_target
+    local dir owner link_target shell
+
+    getent passwd athena >/dev/null 2>&1 || fail "le compte système athena est absent."
+    getent group athena >/dev/null 2>&1 || fail "le groupe système athena est absent."
+    shell="$(getent passwd athena | cut -d: -f7)"
+    # Le chemin de nologin varie (Debian: /usr/sbin, Arch: /usr/bin derrière
+    # /sbin) : c'est le shell réellement enregistré qui doit exister.
+    [[ -n "$shell" && -x "$shell" ]] \
+        || fail "le shell du compte athena est introuvable ou non exécutable : ${shell:-vide}."
 
     for dir in /var/lib/athena /var/log/athena /var/cache/athena; do
         [[ -d "$dir" ]] || fail "$dir absent."
@@ -432,4 +440,8 @@ assert_setup_required_false
 
 run_client_scenarios
 
-log "OK : installation Debian, refus, loopback, Compte, mode Console, idempotence et client vérifiés"
+distro_id="inconnue"
+if [[ -r /etc/os-release ]]; then
+    distro_id="$(. /etc/os-release && printf '%s' "${ID:-inconnue}")"
+fi
+log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence et client vérifiés"

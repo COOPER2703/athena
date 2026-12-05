@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1
+#
+# Image jetable du harnais d'installation (#224) : Arch Linux avec systemd.
+#
+# Le conteneur tourne avec `--privileged --cgroupns=host` et le cgroup de
+# l'hôte monté en écriture ; `run-in-container.sh` y installe Athena depuis une
+# archive réelle (`--archive`), pilote les invites avec `expect`, puis vérifie
+# le service, les ports et les fichiers. Voir `e2e/install/README.md`.
+#
+# L'utilisateur `tester` (UID 1000) a sudo sans mot de passe : install.sh
+# refuse root et escalade étape par étape, comme sur un vrai poste.
+#
+# Sur Arch, pam_systemd vient du paquet `systemd` ; il n'existe ni
+# `libpam-systemd` ni `dbus-user-session` comme sur Debian. `dbus` fournit le
+# bus de session utilisé par le gestionnaire `systemd --user`.
+
+FROM archlinux:latest
+
+ENV container=docker \
+    LANG=C.UTF-8
+
+RUN pacman -Syu --noconfirm \
+ && pacman -S --needed --noconfirm \
+        systemd shadow sudo expect curl ca-certificates \
+        iproute2 procps-ng util-linux openbsd-netcat \
+        dbus pam
+
+RUN useradd --create-home --uid 1000 --shell /bin/bash tester \
+ && printf 'tester ALL=(ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/tester \
+ && chmod 0440 /etc/sudoers.d/tester
+
+# systemd est PID 1 ; SIGRTMIN+3 déclenche un arrêt propre via `docker stop`.
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/lib/systemd/systemd"]

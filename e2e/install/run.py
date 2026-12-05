@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Harnais d'installation en conteneur systemd jetable (#219).
+"""Harnais d'installation en conteneur systemd jetable (#219/#224).
 
-Construit ``e2e/install/Dockerfile.debian``, lance un conteneur privilégié avec
-systemd, y exécute les scénarios de ``run-in-container.sh`` sur une archive
-**réelle** (``--archive`` ou ``ATHENA_E2E_ARCHIVE``), simule un redémarrage de
-la machine, puis nettoie.
+Construit l'image de la distribution demandée (Debian 13 ou Arch), lance un
+conteneur privilégié avec systemd, y exécute les scénarios de
+``run-in-container.sh`` sur une archive **réelle** (``--archive`` ou
+``ATHENA_E2E_ARCHIVE``), simule un redémarrage de la machine, puis nettoie.
+
+Les deux distributions passent **exactement les mêmes assertions** : seul
+l'image et les noms de conteneurs changent. ``--distro both`` exécute Debian
+puis Arch et nomme la distribution dans chaque échec.
 
 Sans archive réelle, le harnais s'arrête avec un message clair : il ne fabrique
 jamais un faux succès. Il n'exécute aucun scénario réseau externe.
 
 Usage :
     python3 e2e/install/run.py --archive dist/athena-linux-x86_64.tar.gz
-    ATHENA_E2E_ARCHIVE=dist/athena-linux-x86_64.tar.gz python3 e2e/install/run.py
+    python3 e2e/install/run.py --distro arch --archive dist/athena-linux-x86_64.tar.gz
+    python3 e2e/install/run.py --distro both --archive dist/athena-linux-x86_64.tar.gz
 
 Codes de sortie : 0 succès, 1 argument ou prérequis invalide, 2 scénario en
-échec.
+échec (pour au moins une distribution demandée).
 """
 
 from __future__ import annotations
@@ -25,29 +30,71 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-DOCKERFILE = HERE / "Dockerfile.debian"
 RUN_IN_CONTAINER = HERE / "run-in-container.sh"
 EXPECT_DIR = HERE / "expect"
 INSTALL_SH = REPO_ROOT / "install.sh"
 DEFAULT_ARCHIVE = REPO_ROOT / "dist" / "athena-linux-x86_64.tar.gz"
 
-IMAGE = "athena-install-e2e:debian"
-CONTAINER = "athena-install-e2e-debian"
-DISK_CONTAINER = "athena-install-e2e-debian-disk"
+
+@dataclass(frozen=True)
+class Distro:
+    """Tout ce qui doit changer d'une distribution à l'autre."""
+
+    name: str
+    dockerfile: Path
+    image: str
+    container: str
+    disk_container: str
 
 
-def log(message: str) -> None:
-    print(f"==> {message}", flush=True)
+DISTROS: dict[str, Distro] = {
+    "debian": Distro(
+        name="debian",
+        dockerfile=HERE / "Dockerfile.debian",
+        image="athena-install-e2e:debian",
+        container="athena-install-e2e-debian",
+        disk_container="athena-install-e2e-debian-disk",
+    ),
+    "arch": Distro(
+        name="arch",
+        dockerfile=HERE / "Dockerfile.arch",
+        image="athena-install-e2e:arch",
+        container="athena-install-e2e-arch",
+        disk_container="athena-install-e2e-arch-disk",
+    ),
+}
 
 
-def fail(message: str, code: int = 1) -> NoReturn:
-    print(f"Erreur : {message}", file=sys.stderr)
-    raise SystemExit(code)
+class HarnessError(Exception):
+    """Échec attribuable à une distribution (ou au harnais lui-même)."""
+
+    def __init__(self, message: str, *, code: int = 2, distro: Distro | None = None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.distro = distro
+
+
+def log(message: str, distro: Distro | None = None) -> None:
+    prefix = f"[{distro.name}] " if distro else ""
+    print(f"==> {prefix}{message}", flush=True)
+
+
+def fail(
+    message: str,
+    code: int = 1,
+    *,
+    distro: Distro | None = None,
+) -> NoReturn:
+    label = f"[{distro.name}] " if distro else ""
+    print(f"Erreur : {label}{message}", file=sys.stderr)
+    raise HarnessError(message, code=code, distro=distro)
 
 
 def run(
@@ -98,15 +145,16 @@ def resolve_archive(argument: str | None) -> Path:
     return archive.resolve()
 
 
-def build_image() -> None:
-    log(f"construction de l'image {IMAGE}")
-    docker("build", "--tag", IMAGE, "--file", str(DOCKERFILE), str(HERE))
+def build_image(distro: Distro) -> None:
+    log(f"construction de l'image {distro.image} ({distro.dockerfile.name})", distro)
+    docker("build", "--tag", distro.image, "--file", str(distro.dockerfile), str(HERE))
 
 
-def require_image() -> None:
-    if docker("image", "inspect", IMAGE, check=False, capture=True).returncode != 0:
+def require_image(distro: Distro) -> None:
+    if docker("image", "inspect", distro.image, check=False, capture=True).returncode != 0:
         fail(
-            f"image {IMAGE} absente : lancez sans --no-build pour la construire."
+            f"image {distro.image} absente : lancez sans --no-build pour la construire.",
+            distro=distro,
         )
 
 
@@ -119,14 +167,15 @@ def remove_container(name: str) -> None:
     )
 
 
-def start_container(name: str, extra: tuple[str, ...] = ()) -> None:
-    remove_container(name)
-    log(f"démarrage du conteneur systemd {name}")
+def start_container(distro: Distro, name: str | None = None, extra: tuple[str, ...] = ()) -> None:
+    container = name or distro.container
+    remove_container(container)
+    log(f"démarrage du conteneur systemd {container}", distro)
     docker(
         "run",
         "--detach",
         "--name",
-        name,
+        container,
         "--privileged",
         "--cgroupns=host",
         "--volume",
@@ -136,16 +185,17 @@ def start_container(name: str, extra: tuple[str, ...] = ()) -> None:
         "--tmpfs",
         "/run/lock",
         *extra,
-        IMAGE,
+        distro.image,
     )
 
 
-def wait_systemd(name: str, timeout: int = 90) -> None:
-    log("attente de systemd")
+def wait_systemd(distro: Distro, name: str | None = None, timeout: int = 120) -> None:
+    container = name or distro.container
+    log("attente de systemd", distro)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         probe = subprocess.run(
-            ["docker", "exec", name, "systemctl", "is-system-running"],
+            ["docker", "exec", container, "systemctl", "is-system-running"],
             capture_output=True,
             text=True,
             check=False,
@@ -156,95 +206,164 @@ def wait_systemd(name: str, timeout: int = 90) -> None:
         time.sleep(1)
 
     logs = subprocess.run(
-        ["docker", "logs", "--tail", "50", name],
+        ["docker", "logs", "--tail", "50", container],
         capture_output=True,
         text=True,
         check=False,
     )
     fail(
-        f"systemd n'a pas démarré dans {name} en {timeout} s.\n"
-        f"--- docker logs ---\n{logs.stdout}{logs.stderr}"
+        f"systemd n'a pas démarré dans {container} en {timeout} s.\n"
+        f"--- docker logs ---\n{logs.stdout}{logs.stderr}",
+        distro=distro,
     )
 
 
-def copy_harness(name: str, archive: Path) -> None:
-    log("copie de l'archive et du harnais dans le conteneur")
-    docker("exec", name, "mkdir", "-p", "/work")
-    docker("cp", str(archive), f"{name}:/work/archive.tar.gz")
-    docker("cp", str(RUN_IN_CONTAINER), f"{name}:/work/run-in-container.sh")
-    docker("cp", str(EXPECT_DIR), f"{name}:/work/expect")
-    docker("exec", name, "chmod", "0755", "/work/run-in-container.sh")
+def copy_harness(distro: Distro, archive: Path) -> None:
+    log("copie de l'archive et du harnais dans le conteneur", distro)
+    docker("exec", distro.container, "mkdir", "-p", "/work")
+    docker("cp", str(archive), f"{distro.container}:/work/archive.tar.gz")
+    docker("cp", str(RUN_IN_CONTAINER), f"{distro.container}:/work/run-in-container.sh")
+    docker("cp", str(EXPECT_DIR), f"{distro.container}:/work/expect")
+    docker("exec", distro.container, "chmod", "0755", "/work/run-in-container.sh")
 
 
-def run_main_scenario(name: str) -> None:
+def run_main_scenario(distro: Distro) -> None:
     log(
         "scénarios : refus, installation, loopback, Compte, mode Console, "
-        "seconde passe, client"
+        "seconde passe, client",
+        distro,
     )
-    docker("exec", name, "bash", "/work/run-in-container.sh")
+    docker("exec", distro.container, "bash", "/work/run-in-container.sh")
 
 
-def assert_service_after_boot(name: str) -> None:
-    log("redémarrage du conteneur (le service doit remonter seul)")
-    docker("restart", name)
-    wait_systemd(name)
+def assert_service_after_boot(distro: Distro) -> None:
+    log("redémarrage du conteneur (le service doit remonter seul)", distro)
+    docker("restart", distro.container)
+    wait_systemd(distro)
 
     active = docker(
-        "exec", name, "systemctl", "is-active", "athena", check=False, capture=True
+        "exec",
+        distro.container,
+        "systemctl",
+        "is-active",
+        "athena",
+        check=False,
+        capture=True,
     )
     if (active.stdout or "").strip() != "active":
         logs = docker(
-            "exec", name, "journalctl", "-u", "athena", "-n", "80", "--no-pager",
-            check=False, capture=True,
+            "exec",
+            distro.container,
+            "journalctl",
+            "-u",
+            "athena",
+            "-n",
+            "80",
+            "--no-pager",
+            check=False,
+            capture=True,
         )
         fail(
             "après redémarrage, athena n'est pas active "
-            f"({(active.stdout or '').strip() or 'inconnu'}).\n{logs.stdout}{logs.stderr}"
+            f"({(active.stdout or '').strip() or 'inconnu'}).\n{logs.stdout}{logs.stderr}",
+            distro=distro,
         )
 
     health = docker(
-        "exec", name, "curl", "-fsS", "--max-time", "10",
+        "exec",
+        distro.container,
+        "curl",
+        "-fsS",
+        "--max-time",
+        "10",
         "http://127.0.0.1:8767/healthz",
-        check=False, capture=True,
+        check=False,
+        capture=True,
     )
     if health.returncode != 0 or '"status"' not in (health.stdout or ""):
-        fail(f"après redémarrage, /healthz ne répond pas correctement.\n{health.stdout}{health.stderr}")
-
-    log("service remonté seul après redémarrage")
-
-
-def run_disk_refusal(keep: bool) -> None:
-    log("refus d'un espace disque insuffisant (conteneur séparé, /opt = 1 Mio)")
-    start_container(DISK_CONTAINER, extra=("--tmpfs", "/opt:size=1m"))
-    try:
-        wait_systemd(DISK_CONTAINER)
-        docker("exec", DISK_CONTAINER, "mkdir", "-p", "/work")
-        docker("cp", str(INSTALL_SH), f"{DISK_CONTAINER}:/work/install.sh")
-        docker("exec", DISK_CONTAINER, "chmod", "0755", "/work/install.sh")
-
-        result = subprocess.run(
-            ["docker", "exec", "-u", "tester", DISK_CONTAINER, "bash", "/work/install.sh"],
-            capture_output=True,
-            text=True,
-            check=False,
+        fail(
+            "après redémarrage, /healthz ne répond pas correctement.\n"
+            f"{health.stdout}{health.stderr}",
+            distro=distro,
         )
-        output = (result.stdout or "") + (result.stderr or "")
-        if result.returncode != 1:
-            fail(
-                "un espace disque insuffisant devrait être refusé avec le code 1 "
-                f"(obtenu {result.returncode}).\n{output}"
-            )
-        if "espace disque" not in output.lower():
-            fail(f"le refus ne mentionne pas l'espace disque.\n{output}")
-        log("refus disque vérifié")
+
+    log("service remonté seul après redémarrage", distro)
+
+
+def run_disk_refusal(distro: Distro) -> None:
+    log("refus d'un espace disque insuffisant (conteneur séparé, /opt = 1 Mio)", distro)
+    start_container(distro, name=distro.disk_container, extra=("--tmpfs", "/opt:size=1m"))
+    wait_systemd(distro, name=distro.disk_container)
+    docker("exec", distro.disk_container, "mkdir", "-p", "/work")
+    docker("cp", str(INSTALL_SH), f"{distro.disk_container}:/work/install.sh")
+    docker("exec", distro.disk_container, "chmod", "0755", "/work/install.sh")
+
+    result = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-u",
+            "tester",
+            distro.disk_container,
+            "bash",
+            "/work/install.sh",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 1:
+        fail(
+            "un espace disque insuffisant devrait être refusé avec le code 1 "
+            f"(obtenu {result.returncode}).\n{output}",
+            distro=distro,
+        )
+    if "espace disque" not in output.lower():
+        fail(
+            f"le refus ne mentionne pas l'espace disque.\n{output}",
+            distro=distro,
+        )
+    log("refus disque vérifié", distro)
+
+
+def run_distro(
+    distro: Distro,
+    archive: Path,
+    *,
+    keep: bool,
+    no_build: bool,
+) -> None:
+    """Exécute tout le harnais pour une distribution, puis nettoie."""
+    try:
+        if no_build:
+            require_image(distro)
+        else:
+            build_image(distro)
+
+        start_container(distro)
+        wait_systemd(distro)
+        copy_harness(distro, archive)
+        run_main_scenario(distro)
+        run_disk_refusal(distro)
+        assert_service_after_boot(distro)
     finally:
-        if not keep:
-            remove_container(DISK_CONTAINER)
+        if keep:
+            log(
+                f"conteneurs conservés pour inspection : docker exec -it {distro.container} bash",
+                distro,
+            )
+        else:
+            remove_container(distro.container)
+            remove_container(distro.disk_container)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Harnais d'installation Athena en conteneur systemd Debian (#219).",
+        description=(
+            "Harnais d'installation Athena en conteneur systemd jetable "
+            "(Debian 13 et Arch, #219/#224)."
+        ),
     )
     parser.add_argument(
         "--archive",
@@ -254,50 +373,66 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--distro",
         default="debian",
-        choices=("debian",),
-        help="distribution du conteneur (Arch arrive avec #224).",
+        choices=("debian", "arch", "both"),
+        help="distribution du conteneur, ou « both » pour la matrice complète.",
     )
     parser.add_argument(
         "--keep",
         action="store_true",
-        help="conserver le conteneur principal pour inspection.",
+        help="conserver les conteneurs pour inspection.",
     )
     parser.add_argument(
         "--no-build",
         action="store_true",
-        help="réutiliser l'image existante au lieu de la reconstruire.",
+        help="réutiliser les images existantes au lieu de les reconstruire.",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    require_docker()
-    archive = resolve_archive(args.archive)
-    log(f"archive : {archive}")
-
-    if args.no_build:
-        require_image()
-    else:
-        build_image()
+    selected = tuple(DISTROS) if args.distro == "both" else (args.distro,)
 
     try:
-        start_container(CONTAINER)
-        wait_systemd(CONTAINER)
-        copy_harness(CONTAINER, archive)
-        run_main_scenario(CONTAINER)
-        run_disk_refusal(keep=args.keep)
-        assert_service_after_boot(CONTAINER)
-    except subprocess.CalledProcessError as error:
-        fail(f"commande en échec : {' '.join(error.cmd)} (code {error.returncode})", 2)
-    finally:
-        if args.keep:
-            log(f"conteneur conservé pour inspection : docker exec -it {CONTAINER} bash")
-        else:
-            remove_container(CONTAINER)
-            remove_container(DISK_CONTAINER)
+        require_docker()
+        archive = resolve_archive(args.archive)
+    except HarnessError as error:
+        return error.code
 
-    log("OK : harnais d'installation Debian au vert")
+    log(f"archive : {archive}")
+    log(f"distributions : {', '.join(selected)}")
+
+    codes: dict[str, int] = {}
+    for name in selected:
+        distro = DISTROS[name]
+        log(f"début de la distribution {name}", distro)
+        try:
+            run_distro(
+                distro,
+                archive,
+                keep=args.keep,
+                no_build=args.no_build,
+            )
+        except HarnessError as error:
+            # fail() a déjà imprimé un message qui nomme la distribution.
+            codes[name] = error.code
+        except subprocess.CalledProcessError as error:
+            print(
+                f"Erreur : [{name}] commande en échec : "
+                f"{' '.join(error.cmd)} (code {error.returncode})",
+                file=sys.stderr,
+            )
+            codes[name] = 2
+        else:
+            codes[name] = 0
+            log("OK : distribution au vert", distro)
+
+    failed = [name for name, code in codes.items() if code != 0]
+    if failed:
+        log(f"échec de la matrice pour : {', '.join(failed)}")
+        return max(codes[name] for name in failed)
+
+    log(f"OK : harnais d'installation au vert sur {', '.join(selected)}")
     return 0
 
 

@@ -1,8 +1,13 @@
-# Harnais d'installation (#219)
+# Harnais d'installation (#219, matrice #224)
 
-Seam 2 du Déploiement local : un conteneur **systemd jetable** Debian 13,
-dans lequel `install.sh` installe réellement le Serveur depuis une archive de
-release. Il complète `make e2e` (parcours navigateur) et ne le remplace pas.
+Seam 2 du Déploiement local : un conteneur **systemd jetable** — Debian 13 ou
+Arch — dans lequel `install.sh` installe réellement le Serveur depuis une
+archive de release. Il complète `make e2e` (parcours navigateur) et ne le
+remplace pas.
+
+Les deux distributions exécutent **exactement les mêmes scénarios et les mêmes
+assertions** ; seules l'image et les noms de conteneurs changent. Un échec
+nomme toujours la distribution concernée.
 
 Ce harnais ne remplace pas le build de l'archive : il **exige** une archive
 réelle et refuse de faire semblant si elle manque.
@@ -11,7 +16,8 @@ réelle et refuse de faire semblant si elle manque.
 
 - Docker (avec le droit de lancer `--privileged`) ;
 - une archive de release : `dist/athena-linux-x86_64.tar.gz` ;
-- environ 2 Go libres (image Debian + archive + venv dans le conteneur).
+- environ 2 Go libres par distribution (image + archive + venv dans le
+  conteneur) ; `--distro both` en demande donc à peu près le double.
 
 Construire l'archive (long, réseau requis) :
 
@@ -25,11 +31,15 @@ bash packaging/build-release.sh --version <tag> --out dist
 # Archive par défaut : dist/athena-linux-x86_64.tar.gz
 make install-e2e
 
-# Ou directement
-python3 e2e/install/run.py --archive dist/athena-linux-x86_64.tar.gz
+# Ou directement, distribution par distribution
+python3 e2e/install/run.py --distro debian --archive dist/athena-linux-x86_64.tar.gz
+python3 e2e/install/run.py --distro arch --archive dist/athena-linux-x86_64.tar.gz
 
-# Variable d'environnement équivalente
-ATHENA_E2E_ARCHIVE=dist/athena-linux-x86_64.tar.gz python3 e2e/install/run.py
+# Les deux à la suite (mêmes assertions, sorties séparées)
+python3 e2e/install/run.py --distro both --archive dist/athena-linux-x86_64.tar.gz
+
+# Variable d'environnement équivalente pour l'archive
+ATHENA_E2E_ARCHIVE=dist/athena-linux-x86_64.tar.gz python3 e2e/install/run.py --distro arch
 ```
 
 Options :
@@ -37,16 +47,39 @@ Options :
 | Option | Effet |
 | --- | --- |
 | `--archive <chemin>` | archive à installer (sinon `ATHENA_E2E_ARCHIVE`, sinon `dist/…`). |
-| `--distro debian` | distribution du conteneur ; Arch arrive avec #224. |
-| `--keep` | conserve le conteneur principal pour inspection. |
-| `--no-build` | réutilise l'image `athena-install-e2e:debian` existante. |
+| `--distro debian` | conteneur Debian 13 (`athena-install-e2e:debian`). |
+| `--distro arch` | conteneur Arch (`athena-install-e2e:arch`). |
+| `--distro both` | Debian puis Arch ; chaque échec nomme sa distribution. |
+| `--keep` | conserve les conteneurs (inspection par `docker exec`). |
+| `--no-build` | réutilise les images `athena-install-e2e:*` existantes. |
 
-Le driver construit l'image, démarre le conteneur avec
-`--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw`, attend
-systemd, copie l'archive et le harnais, exécute les scénarios, redémarre le
-conteneur (simulation du boot), puis nettoie.
+Le driver construit l'image de la distribution demandée, démarre le conteneur
+avec `--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw`,
+attend systemd, copie l'archive et le harnais, exécute les scénarios, redémarre
+le conteneur (simulation du boot), puis nettoie. `--distro both` enchaîne les
+deux et rend un code non nul si l'une échoue.
+
+## Matrice et déclencheurs
+
+| Où | Déclencheur |
+| --- | --- |
+| Local | `make install-e2e` (Debian) ou `run.py --distro arch` / `both`. |
+| CI, à la demande | `workflow_dispatch` du workflow `Installation E2E`. |
+| CI, nocturne | `schedule: cron '0 3 * * *'`, pour détecter une dérive des paquets. |
+| CI, PR ciblée | `pull_request` **avec `paths`** : `install.sh`, `packaging/**`, `e2e/install/**`, `pyproject.toml`, `uv.lock`, `Dockerfile`, le workflow lui-même. |
+
+La matrice CI construit d'abord l'archive réelle
+(`packaging/build-release.sh`), la téléverse comme artefact, puis lance un job
+`install` par distribution (`debian`, `arch`) avec `fail-fast: false`.
+Chaque job téléverse son journal (`install-e2e-logs-<distro>`) en cas d'échec,
+ce qui rend un échec directement attribuable à une distribution.
+
+Le workflow **ne tourne pas sur chaque PR** : une PR qui ne touche pas le
+packaging ne la déclenche pas.
 
 ## Ce que le harnais vérifie
+
+Les scénarios ci-dessous sont identiques sur Debian et sur Arch.
 
 Avant toute écriture, dans le conteneur :
 
@@ -63,6 +96,8 @@ Installation réelle, pilotée par `expect` en tant qu'utilisateur `tester`
 - `systemctl is-active athena` → `active` ;
 - `/healthz` → `200` et `{"status":"ok"}` ;
 - la SPA est servie sur `/` ;
+- le Compte et le groupe système `athena` existent, et son shell `nologin`
+  enregistré est exécutable (son chemin diffère entre Debian et Arch) ;
 - `/var/lib/athena`, `/var/log/athena` et `/var/cache/athena` appartiennent à
   `athena:athena` sans écriture groupe/autres ;
 - `/etc/athena/athena.env` est `0640 root:athena` ;
@@ -108,8 +143,11 @@ Client desktop (#220), dans le même conteneur :
   push-to-talk ne sont pas automatisés. La **checklist manuelle PipeWire** de
   `docs/deploiement-local.md` (section 4) les couvre.
 - La clé Gemini factice ouvre les Surfaces sans appel réseau ; le validateur
-  réel et le parcours d'Installation guidée appartiennent à #221/#222.
-- Aucun scénario Arch : la matrice complète arrive avec #224.
+  réel et le parcours `--headless` appartiennent à #222. Le mode Console (#221)
+  est couvert jusque-là, y compris l'attente sans Entrée.
+- Arch et Debian sont des conteneurs, pas des postes réels : ni session
+  graphique réelle ni PipeWire. La matrice prouve l'installation systemd et le
+  client sandboxé, pas le rendu audio.
 - Le harnais ne construit pas l'archive : il l'exige, pour que « une commande »
   soit testée sur l'artefact réellement publié. L'archive doit avoir été
   construite depuis le même commit (elle embarque `install.sh`).
