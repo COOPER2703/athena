@@ -1890,6 +1890,9 @@ wait_for_client_connected() {
     done
 
     warn "le client n'a pas atteint « connected » en ${timeout} s. L'unité reste installée et redémarre ; vérifiez « systemctl --user status ${CLIENT_SERVICE_NAME} »."
+    if [[ -n "$body" ]]; then
+        warn "dernier état de la page de couplage : ${body}"
+    fi
     return 1
 }
 

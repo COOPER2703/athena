@@ -334,7 +334,7 @@ assert_no_master_key_in_home() {
 }
 
 wait_for_client_connected() {
-    local body attempt
+    local body attempt state unit_log
     body=""
     for attempt in $(seq 1 60); do
         body="$(curl -fsS --max-time 2 "http://127.0.0.1:8768/api/state" 2>/dev/null || true)"
@@ -343,7 +343,11 @@ wait_for_client_connected() {
         fi
         sleep 1
     done
-    fail "le client n'a pas atteint « connected » en 60 s : ${body:-aucune réponse}"
+    state="$(client_unit_state is-active)"
+    unit_log="$(as_tester journalctl --user -u athena-client -n 60 --no-pager 2>&1 || true)"
+    fail "le client n'a pas atteint « connected » en 60 s (unité : ${state:-inconnu}) : ${body:-aucune réponse}
+--- journal athena-client ---
+${unit_log}"
 }
 
 assert_no_browser_opened() {
