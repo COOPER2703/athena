@@ -15,16 +15,19 @@
 # plus) puis ouvre la page du client et rappelle où créer un Jeton. Le mode
 # `--headless` (#222) fait tout au terminal, sans navigateur : setup ou login,
 # clé maître affichée une seule fois, clé Gemini facultative, puis forge et
-# écriture du Jeton du client local. Le cycle de vie (#223) reste à livrer.
+# écriture du Jeton du client local. Le cycle de vie (#223) complète le tout :
+# mise à jour par relance et bascule atomique de `current`, `--uninstall` qui
+# conserve l'état et `--purge` après confirmation tapée en toutes lettres.
 # La collecte de l'archive, la somme SHA-256, l'extraction et la lecture de
 # `VERSION` viennent du squelette #218 et restent utilisables.
 #
 # Codes de sortie (décision figée du déploiement local) :
 #   0    succès (service sain, Installation complète ou explicitement passée)
 #   1    pré-vérification refusée (root, terminal, archive, somme, distribution,
-#        ports, disque, systemd)
-#   2    échec d'installation (extraction, venv, unité, démarrage) — et, tant
-#        que le cycle de vie n'est pas livré, « non encore implémenté »
+#        ports, disque, systemd) — et purge refusée (confirmation différente
+#        de « PURGE », rien n'a été modifié)
+#   2    échec d'installation (extraction, venv, unité, démarrage) ou de
+#        désinstallation/purge (suppression impossible)
 #   3    Installation incomplète mais service sain (clé Gemini refusée ou
 #        absente, attente Console expirée)
 #   130  interruption Ctrl-C (services laissés actifs, annoncé)
@@ -36,7 +39,8 @@ set -Eeuo pipefail
 
 # SC2155 : les `local x="$(…)"` ci-dessous ne masquent aucun échec utile ;
 # chaque commande dont le statut compte est testée explicitement.
-# SC2329 : les points d'extension #220-#223 sont définis et appelés plus tard.
+# SC2329 : certaines aides ne sont appelées que par un mode (Console, headless,
+# cycle de vie), donc pas sur tous les chemins visibles par shellcheck.
 # shellcheck disable=SC2155,SC2329
 
 readonly ASSET_NAME="athena-linux-x86_64.tar.gz"
@@ -129,9 +133,21 @@ Options :
   --headless             Tout faire dans le terminal, sans navigateur.
   --version <tag>        Version à installer (asset fixe sous releases/download/<tag>).
   --archive <chemin|url> Archive de release locale ou URL (sinon : dernière release).
-  --uninstall            Désinstaller en conservant l'état (ticket #223, à venir).
-  --purge                Tout supprimer après confirmation explicite (ticket #223, à venir).
+  --uninstall            Désinstaller le programme et les unités en conservant l'état,
+                         les journaux et le Compte système.
+  --purge                Tout supprimer (programme, unités, état, journaux, cache,
+                         Compte système) après confirmation explicitement tapée « PURGE ».
   --help                 Afficher cette aide et quitter.
+
+Relancer avec une nouvelle --version (ou une autre archive) installe la nouvelle
+version dans releases/<version>, bascule « current » atomiquement, recharge
+systemd et redémarre le service en conservant l'ancienne version pour un retour
+manuel. Relancer la même version active est un no-op.
+
+--uninstall et --purge s'exécutent avant les pré-vérifications de distribution,
+de ports et d'espace disque : une machine déjà démontée peut être nettoyée.
+Une purge dont la confirmation n'est pas exactement « PURGE » ne modifie rien
+et sort en code 1.
 
 Sans --archive, l'archive est téléchargée depuis :
   https://github.com/COOPER2703/athena/releases/latest/download/athena-linux-x86_64.tar.gz
@@ -146,8 +162,8 @@ et passe par sudo séparément. Relancer la même version est un no-op.
 
 Codes de sortie :
   0    succès
-  1    pré-vérification refusée (root, terminal, archive, somme, distribution, ports, disque, systemd)
-  2    échec d'installation (y compris « non encore implémenté »)
+  1    pré-vérification refusée, ou purge refusée (confirmation différente de PURGE)
+  2    échec d'installation, de désinstallation ou de purge
   3    Installation incomplète mais service sain
   130  interruption Ctrl-C
 EOF
@@ -496,6 +512,29 @@ privileged() {
     fi
 }
 
+# Variante non fatale, réservée au cycle de vie : une désinstallation doit
+# rester idempotente sur une machine où le service, l'unité ou le Compte ne
+# sont déjà plus là. L'étape est annoncée comme les autres.
+privileged_soft() {
+    local description="$1"
+    shift
+    log "Étape privilégiée : $description"
+    if ! sudo "$@"; then
+        warn "étape non aboutie (poursuite) : $description"
+        return 1
+    fi
+}
+
+# Variante qui rend le statut sans sortir : l'appelant peut restaurer l'état
+# antérieur (par exemple l'ancienne version d'une release) avant d'annoncer
+# l'échec. L'étape est annoncée comme les autres.
+privileged_status() {
+    local description="$1"
+    shift
+    log "Étape privilégiée : $description"
+    sudo "$@"
+}
+
 require_sudo() {
     command -v sudo >/dev/null 2>&1 \
         || die 1 "sudo est introuvable. Le Déploiement local l'utilise pour chaque étape privilégiée."
@@ -605,20 +644,49 @@ install_release() {
     privileged "installation du lanceur bin/athena-client" \
         install -D -m 0755 "$WORK_DIR/athena-client" "$staging/bin/athena-client"
 
-    privileged "publication du répertoire de version $RELEASE_VERSION" \
-        rm -rf -- "$target"
-    privileged "bascule du répertoire final vers $target" \
-        mv -- "$staging" "$target"
+    # Une version déjà présente (re-run de la même version alors que le
+    # service est arrêté, réinstallation d'une version conservée) est mise de
+    # côté par un renommage, jamais supprimée avant que la nouvelle soit
+    # complète. Si le venv ou le wheelhouse échoue, l'ancienne est restaurée :
+    # `current` ne reste pas cassé.
+    local backup="${RELEASES_DIR}/.previous-${RELEASE_VERSION}-$$"
+    local had_previous=0
+    if [[ -e "$target" ]]; then
+        privileged "mise de côté de la version existante $RELEASE_VERSION" \
+            mv -- "$target" "$backup"
+        had_previous=1
+    fi
+    if ! privileged_status "bascule du répertoire final vers $target" \
+        mv -- "$staging" "$target"; then
+        if (( had_previous == 1 )); then
+            sudo mv -- "$backup" "$target" >/dev/null 2>&1 || true
+        fi
+        die 2 "publication du répertoire de version $RELEASE_VERSION impossible."
+    fi
 
-    privileged "création de l'environnement Python $target/venv (hors ligne)" \
-        "$target/python/bin/python3.12" -m venv "$target/venv" \
-        || die 2 "création du venv impossible (ensurepip absent de l'interpréteur autonome ?)."
-    privileged "installation du wheelhouse hors ligne (pip --no-index)" \
+    if ! privileged_status "création de l'environnement Python $target/venv (hors ligne)" \
+        "$target/python/bin/python3.12" -m venv "$target/venv"; then
+        sudo rm -rf -- "$target" >/dev/null 2>&1 || true
+        if (( had_previous == 1 )); then
+            sudo mv -- "$backup" "$target" >/dev/null 2>&1 || true
+        fi
+        die 2 "création du venv impossible (ensurepip absent de l'interpréteur autonome ?)."
+    fi
+    if ! privileged_status "installation du wheelhouse hors ligne (pip --no-index)" \
         "$target/venv/bin/python" -m pip install \
-        --disable-pip-version-check --no-index --find-links "$target/wheelhouse" athena \
-        || die 2 "installation du wheelhouse hors ligne impossible."
+        --disable-pip-version-check --no-index --find-links "$target/wheelhouse" athena; then
+        sudo rm -rf -- "$target" >/dev/null 2>&1 || true
+        if (( had_previous == 1 )); then
+            sudo mv -- "$backup" "$target" >/dev/null 2>&1 || true
+        fi
+        die 2 "installation du wheelhouse hors ligne impossible."
+    fi
     privileged "retrait du wheelhouse après installation (le venv suffit)" \
         rm -rf -- "$target/wheelhouse"
+    if (( had_previous == 1 )); then
+        privileged "retrait de la version précédente mise de côté" \
+            rm -rf -- "$backup"
+    fi
 }
 
 switch_current() {
@@ -1876,14 +1944,144 @@ run_headless_mode() {
     return 3
 }
 
-# --- Points d'extension du cycle de vie (#223) ----------------------------
+# --- Cycle de vie (#223) : mise à jour, désinstallation, purge ------------
+
+client_unit_file() {
+    printf '%s\n' "$(client_unit_dir)/$CLIENT_SERVICE_NAME"
+}
+
+client_unit_wants_link() {
+    printf '%s\n' "$(client_unit_dir)/graphical-session.target.wants/$CLIENT_SERVICE_NAME"
+}
+
+# Arrêt et désactivation best-effort : une unité absente ne doit pas faire
+# échouer une désinstallation déjà faite. L'unité client vit dans le
+# gestionnaire systemd --user de l'utilisateur courant, sans sudo.
+stop_services_for_uninstall() {
+    if command -v systemctl >/dev/null 2>&1; then
+        privileged_soft "arrêt de $SERVICE_NAME (s'il existe)" \
+            systemctl stop "$SERVICE_NAME"
+        privileged_soft "désactivation de $SERVICE_NAME (s'il existe)" \
+            systemctl disable "$SERVICE_NAME"
+        systemctl --user stop "$CLIENT_SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl --user disable "$CLIENT_SERVICE_NAME" >/dev/null 2>&1 || true
+        log "$CLIENT_SERVICE_NAME arrêté et désactivé pour l'utilisateur courant (s'il existait)"
+    else
+        warn "systemctl introuvable : les services ne peuvent pas être arrêtés proprement."
+    fi
+}
+
+# Retire le programme, les unités et la configuration d'orchestration. L'état
+# (/var/lib/athena), les journaux (/var/log/athena), le Compte système et le
+# fichier de couplage du client restent volontairement en place.
+remove_program_and_units() {
+    privileged "retrait de l'unité système $UNIT_FILE" \
+        rm -f -- "$UNIT_FILE"
+    privileged "retrait des drop-ins de $SERVICE_NAME" \
+        rm -rf -- "${UNIT_FILE}.d"
+
+    rm -f -- "$(client_unit_file)"
+    rm -f -- "$(client_unit_wants_link)"
+    log "unité client retirée (s'il y en avait une) : $(client_unit_file)"
+
+    privileged "retrait du programme $ATHENA_ROOT (releases et modèles)" \
+        rm -rf -- "$ATHENA_ROOT"
+    privileged "retrait de la configuration $CONFIG_DIR" \
+        rm -rf -- "$CONFIG_DIR"
+    privileged "retrait du cache $CACHE_DIR" \
+        rm -rf -- "$CACHE_DIR"
+}
+
+reload_units_after_removal() {
+    if command -v systemctl >/dev/null 2>&1; then
+        privileged_soft "rechargement des unités systemd après retrait" \
+            systemctl daemon-reload
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+}
+
+print_uninstall_summary() {
+    log "désinstallation terminée"
+    cat <<EOF
+
+Conservé intentionnellement :
+  État            : ${STATE_DIR}
+  Journaux        : ${LOG_DIR}
+  Compte système  : ${SYSTEM_USER}
+  Couplage client : $(client_config_dir)/client.json
+
+Réinstaller : relancez install.sh ; les données existantes sont retrouvées
+sans repasser par l'Installation applicative.
+Tout effacer : install.sh --purge (confirmation tapée « PURGE »).
+EOF
+}
 
 uninstall() {
-    die 2 "la désinstallation (« --uninstall ») n'est pas encore implémentée (ticket #223). Rien n'a été modifié."
+    require_sudo
+    log "désinstallation : programme et unités retirés ; état, journaux et Compte système conservés"
+
+    stop_services_for_uninstall
+    remove_program_and_units
+    reload_units_after_removal
+    print_uninstall_summary
+}
+
+# --- Purge ----------------------------------------------------------------
+
+purge_confirmation_prompt() {
+    cat > /dev/tty <<'EOF'
+Purge d'Athena : TOUT sera supprimé — programme, unités, configuration,
+état (/var/lib/athena), journaux (/var/log/athena), cache
+(/var/cache/athena), le Compte système athena et ~/.config/athena.
+Cette action est irréversible.
+EOF
+    printf 'Tapez PURGE en toutes lettres pour confirmer : ' > /dev/tty
+}
+
+# Rend 0 seulement si la ligne tapée est exactement « PURGE ». Toute autre
+# réponse (ou une lecture interrompue) refuse : la purge est irréversible.
+prompt_purge_confirmation() {
+    purge_confirmation_prompt
+    local response=""
+    if ! IFS= read -r response < /dev/tty; then
+        return 1
+    fi
+    [[ "$response" == "PURGE" ]]
 }
 
 purge() {
-    die 2 "la purge (« --purge ») n'est pas encore implémentée (ticket #223). Rien n'a été modifié."
+    require_terminal
+    if ! prompt_purge_confirmation; then
+        warn "purge annulée : la confirmation tapée n'était pas « PURGE ». Rien n'a été modifié."
+        return 1
+    fi
+
+    # La désinstallation retire déjà programme, unités et cache, et conserve
+    # l'état : la purge n'a plus qu'à effacer ce qui reste.
+    uninstall
+
+    privileged "retrait de l'état $STATE_DIR" \
+        rm -rf -- "$STATE_DIR"
+    privileged "retrait des journaux $LOG_DIR" \
+        rm -rf -- "$LOG_DIR"
+    privileged "retrait du cache $CACHE_DIR" \
+        rm -rf -- "$CACHE_DIR"
+
+    if getent passwd "$SYSTEM_USER" >/dev/null 2>&1; then
+        privileged "suppression du compte système $SYSTEM_USER" \
+            userdel "$SYSTEM_USER"
+    else
+        log "compte système $SYSTEM_USER déjà absent"
+    fi
+    if getent group "$SYSTEM_GROUP" >/dev/null 2>&1; then
+        privileged "suppression du groupe système $SYSTEM_GROUP" \
+            groupdel "$SYSTEM_GROUP"
+    else
+        log "groupe système $SYSTEM_GROUP déjà absent"
+    fi
+
+    rm -rf -- "$(client_config_dir)"
+    log "purge terminée : rien d'Athena ne reste sur cette machine"
 }
 
 # --- Archive (héritée du squelette #218) ---------------------------------
@@ -2035,13 +2233,19 @@ main() {
 
     require_not_root
 
+    # Le cycle de vie s'exécute avant les pré-vérifications lourdes : une
+    # machine déjà démontée (distribution inconnue, ports libres, disque
+    # plein) doit pouvoir être désinstallée ou purgée.
     if [[ $OPT_UNINSTALL -eq 1 ]]; then
         uninstall
+        exit 0
     fi
 
     if [[ $OPT_PURGE -eq 1 ]]; then
-        require_terminal
-        purge
+        if ! purge; then
+            exit 1
+        fi
+        exit 0
     fi
 
     preflight

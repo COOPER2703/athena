@@ -245,7 +245,11 @@ guide l'Installation dans la Console (mode par défaut : ouverture du navigateur
 de `installation_complete`, page du client et rappel du Jeton) ; le mode `--headless`
 fait tout au terminal (setup ou login, clé maître affichée une fois, clé Gemini facultative,
 Jeton du client local forgé sans être affiché) sans jamais ouvrir de navigateur. Le cycle
-de vie arrive par le ticket #223.
+de vie (#223) est livré : relancer avec une nouvelle `--version` bascule `current`
+atomiquement et conserve l'ancienne version, `--uninstall` retire le programme et les
+unités en conservant l'état, les journaux et le Compte système, et `--purge` efface tout
+après une confirmation tapée `PURGE` (une autre réponse sort en code 1 sans rien
+modifier).
 
 - Chemins : `/opt/athena/releases/<version>/` derrière `/opt/athena/current` (bascule
   atomique), `/opt/athena/models` partagé ; état `/var/lib/athena`, journaux

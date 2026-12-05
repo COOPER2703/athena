@@ -5,8 +5,9 @@ Construit l'image de la distribution demandée (Debian 13 ou Arch), lance un
 conteneur privilégié avec systemd, y exécute les scénarios de
 ``run-in-container.sh`` sur une archive **réelle** (``--archive`` ou
 ``ATHENA_E2E_ARCHIVE``), simule un redémarrage de la machine, puis nettoie.
-Les scénarios couvrent l'installation, le mode Console, le client desktop et
-l'Installation ``--headless`` (#222).
+Les scénarios couvrent l'installation, le mode Console, le client desktop,
+l'Installation ``--headless`` (#222) et le cycle de vie (#223) : ``--uninstall``,
+réinstallation sans nouvelle Installation, ``--purge`` refusée puis confirmée.
 
 Les deux distributions passent **exactement les mêmes assertions** : seul
 l'image et les noms de conteneurs changent. ``--distro both`` exécute Debian
@@ -292,6 +293,22 @@ def assert_service_after_boot(distro: Distro) -> None:
     log("service remonté seul après redémarrage", distro)
 
 
+def run_lifecycle_scenario(distro: Distro) -> None:
+    """Exécute --uninstall, la réinstallation et --purge après le test de boot."""
+    log(
+        "scénario cycle de vie : --uninstall, réinstallation sans Installation, "
+        "--purge refusée puis confirmée",
+        distro,
+    )
+    docker(
+        "exec",
+        distro.container,
+        "bash",
+        "/work/run-in-container.sh",
+        "lifecycle",
+    )
+
+
 def run_disk_refusal(distro: Distro) -> None:
     log("refus d'un espace disque insuffisant (conteneur séparé, /opt = 1 Mio)", distro)
     start_container(distro, name=distro.disk_container, extra=("--tmpfs", "/opt:size=1m"))
@@ -349,6 +366,7 @@ def run_distro(
         run_main_scenario(distro)
         run_disk_refusal(distro)
         assert_service_after_boot(distro)
+        run_lifecycle_scenario(distro)
     finally:
         if keep:
             log(

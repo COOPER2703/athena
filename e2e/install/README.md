@@ -159,6 +159,28 @@ Mode `--headless` (#222), à la fin du même conteneur :
   `/var/log/athena`) ;
 - les ports 8765, 8766 et 8767 restent liés en loopback avec la clé effective.
 
+Cycle de vie (#223), après le test de redémarrage du conteneur :
+
+- `install.sh --uninstall` sur un pty (`expect/lifecycle.exp`) arrête et
+  désactive les deux unités, retire `/etc/systemd/system/athena.service`,
+  `~/.config/systemd/user/athena-client.service`, `/opt/athena`, `/etc/athena`
+  et `/var/cache/athena` ;
+- `/var/lib/athena`, `/var/log/athena`, le Compte système `athena` et le
+  fichier de couplage `~/.config/athena/client.json` subsistent, et la clé
+  maître est inchangée ;
+- réinstaller la **même archive** remonte le service sans nouvelle Installation
+  applicative : `setup_required` reste `false` et la clé maître est retrouvée ;
+- `--purge` avec une confirmation fausse (`expect/purge.exp wrong`) sort en
+  code 1 et ne supprime rien : service actif, `/opt/athena` et `/var/lib/athena`
+  présents, Compte système présent ;
+- `--purge` avec `PURGE` (`expect/purge.exp confirm`) efface `/var/lib/athena`,
+  `/var/log/athena`, `/opt/athena`, `/etc/athena`, `/var/cache/athena` et
+  `~/.config/athena` ; `getent passwd athena` échoue et le service est arrêté.
+
+Le scénario de cycle de vie est lancé par `run.py` **après** le redémarrage du
+conteneur, parce que la purge finale supprime le service que ce redémarrage
+vérifie.
+
 ## Limites assumées
 
 - Aucune session PipeWire ni micro réel : la Veille, le couplage audio et le
