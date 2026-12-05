@@ -40,7 +40,7 @@ expect {
     }
     eof {}
     timeout {
-        puts stderr "ECHEC : install.sh --purge n'a pas terminé dans le délai imparti."
+        puts stderr "ÉCHEC : install.sh --purge n'a pas terminé dans le délai imparti."
         exit 1
     }
 }
@@ -49,7 +49,7 @@ set result [wait]
 set code [lindex $result 3]
 
 if {$code != $expected} {
-    puts stderr "ECHEC : install.sh --purge a rendu le code $code (attendu $expected)."
+    puts stderr "ÉCHEC : install.sh --purge a rendu le code $code (attendu $expected)."
     exit 1
 }
 

@@ -82,6 +82,18 @@ def test_console_mode_is_not_the_headless_branch() -> None:
     assert default > headless
 
 
+def test_finish_installation_does_not_install_the_client_before_the_console() -> None:
+    """La Console s'ouvre avant que le client ne soit installé (#221)."""
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    start = text.index("finish_installation() {")
+    section = text[start : text.index("client_config_dir()", start)]
+
+    assert "install_client" not in section
+    assert section.index("if [[ $OPT_HEADLESS -eq 1 ]]") < section.index(
+        "run_console_mode"
+    )
+
+
 # --- 2. Ouverture du navigateur ------------------------------------------
 
 
@@ -264,6 +276,31 @@ def test_run_console_mode_opens_then_waits_then_opens_client() -> None:
         "open:http://127.0.0.1:8768/",
         "summary",
     ], order
+
+
+def test_run_console_mode_installs_the_client_after_the_installation() -> None:
+    """Le client s'installe après l'attente, jamais avant l'ouverture Console."""
+    result = source_bash(
+        'calls=""\n'
+        "wait_for_installation() { calls=\"$calls wait\"; return 0; }\n"
+        'open_url() { calls="$calls open:$1"; return 0; }\n'
+        'install_client() { calls="$calls install"; CLIENT_INSTALLED=1; }\n'
+        'print_summary() { calls="$calls summary"; }\n'
+        "log() { :; }\n"
+        "WANT_CLIENT=1\n"
+        "CLIENT_INSTALLED=0\n"
+        "run_console_mode\n"
+        'printf "%s\\n" "$calls"',
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().split() == [
+        "open:http://localhost:8767/",
+        "wait",
+        "install",
+        "open:http://127.0.0.1:8768/",
+        "summary",
+    ]
 
 
 def test_run_console_mode_times_out_with_die_three() -> None:

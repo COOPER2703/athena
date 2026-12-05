@@ -77,6 +77,17 @@ def test_help_lists_the_documented_flags() -> None:
     assert "serveur" in output.lower()
 
 
+def test_release_build_verifies_the_pyaudio_manylinux_tag() -> None:
+    """PyAudio doit être réparé/vérifié manylinux_2_28, pas seulement compilé."""
+    text = (REPO_ROOT / "packaging" / "Dockerfile.release").read_text(
+        encoding="utf-8"
+    )
+
+    assert "auditwheel" in text
+    assert "manylinux_2_28_x86_64" in text
+    assert "[Pp]y[Aa]udio-" in text
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="le script refuse root par conception")
 def test_purge_without_a_terminal_is_refused_cleanly() -> None:
     result = run_install("--purge")
@@ -126,7 +137,25 @@ def test_a_lying_sha256sums_is_refused(tmp_path: Path) -> None:
     archive = make_archive(tmp_path)
     write_sha256sums(archive, digest="0" * 64)
 
-    result = run_install("--archive", str(archive))
+    # Depuis #217/#220 le menu refuse sans /dev/tty : on exerce la vérification
+    # par la fonction sourcée, comme le test de l'archive valide.
+    env = os.environ.copy()
+    env["INSTALL_SH"] = str(INSTALL_SH)
+    code = (
+        'source "$INSTALL_SH"\n'
+        f'ARCHIVE_PATH="{archive}"\n'
+        f'MANIFEST_PATH="{tmp_path / "SHA256SUMS"}"\n'
+        "verify_sha256\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env=env,
+        timeout=60,
+        check=False,
+    )
 
     output = (result.stdout + result.stderr).lower()
     assert result.returncode == 1, output

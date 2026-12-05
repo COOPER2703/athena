@@ -54,8 +54,8 @@ REQUIRED_CLIENT_UNIT_DIRECTIVES = (
     "RestartSec=2",
     "ProtectSystem=strict",
     "ProtectHome=yes",
-    "BindPaths=%h/.config/athena",
-    "ReadWritePaths=%h/.config/athena",
+    "BindPaths=-%h/.config/athena",
+    "ReadWritePaths=-%h/.config/athena",
     "PrivateTmp=yes",
     "NoNewPrivileges=yes",
     "RestrictAddressFamilies=AF_UNIX AF_INET",
@@ -144,6 +144,40 @@ def test_menu_choice_rejects_invalid_response(response: str) -> None:
     result = source_bash(f"menu_choice_to_client {json.dumps(response)}")
 
     assert result.returncode == 1
+
+
+def test_choose_installation_refuses_without_a_terminal() -> None:
+    """Pas de défaut silencieux : sans /dev/tty, le menu refuse (code 1)."""
+    env = os.environ.copy()
+    env["INSTALL_SH"] = str(INSTALL_SH)
+    result = subprocess.run(
+        ["bash", "-c", 'source "$INSTALL_SH"\nchoose_installation'],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        # Une nouvelle session n'a pas de terminal de contrôle : /dev/tty
+        # reste impossible à ouvrir, comme sous `curl … | bash`.
+        start_new_session=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert "terminal" in combined.lower()
+    assert "aucune installation n'a été modifiée" in combined
+
+
+def test_preflight_refusals_happen_before_the_menu() -> None:
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    start = text.index("main() {")
+    section = text[start:]
+
+    root = section.index("require_not_root")
+    preflight = section.index("preflight\n")
+    menu = section.index("choose_installation\n")
+    assert root < preflight < menu
 
 
 # --- 3. Fichier de couplage ----------------------------------------------

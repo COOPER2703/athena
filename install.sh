@@ -70,7 +70,8 @@ readonly CLIENT_SERVICE_NAME="athena-client.service"
 readonly CLIENT_PAGE_URL="http://127.0.0.1:8768"
 readonly CLIENT_SERVER_URL="ws://127.0.0.1:8765"
 readonly CLIENT_TOKEN_NAME="athena-local-client"
-readonly MIN_FREE_KIB=$((2 * 1024 * 1024)) # 2 Gio
+readonly MIN_FREE_KIB=$((2 * 1024 * 1024))      # 2 Gio sur /opt et /var
+readonly MIN_FREE_TMP_KIB=$((3 * 1024 * 1024))  # 3 Gio dans TMPDIR (extraction)
 
 readonly MANAGED_PORTS=(8765 8766 8767 8768)
 
@@ -131,7 +132,7 @@ Gemini refusée laisse l'Installation incomplète et sort en code 3.
 
 Options :
   --headless             Tout faire dans le terminal, sans navigateur.
-  --version <tag>        Version à installer (asset fixe sous releases/download/<tag>).
+  --version <tag>        Version à installer (artefact à nom fixe sous releases/download/<tag>).
   --archive <chemin|url> Archive de release locale ou URL (sinon : dernière release).
   --uninstall            Désinstaller le programme et les unités en conservant l'état,
                          les journaux et le Compte système.
@@ -198,14 +199,12 @@ menu_choice_to_client() {
 }
 
 # Lit le choix sur /dev/tty, le valide et fixe WANT_CLIENT. Le menu s'affiche
-# après les pré-vérifications et avant toute écriture. Sans terminal de
-# contrôle (tube, CI), le défaut « Serveur seul » s'applique avec un
-# avertissement explicite : aucune installation de client ne se devine.
+# après les pré-vérifications et avant toute écriture. Un mode non interactif
+# est interdit (#217) : sans terminal de contrôle (tube, CI), le menu refuse au
+# lieu de choisir un défaut silencieux.
 choose_installation() {
     if ! ( exec </dev/tty ) 2>/dev/null; then
-        warn "aucun terminal interactif : choix par défaut « Serveur seul ». Relancez depuis un terminal pour ajouter le client desktop."
-        WANT_CLIENT=0
-        return 0
+        die 1 "aucun terminal interactif (/dev/tty) : le menu d'installation exige un terminal. Relancez depuis un terminal ; aucune installation n'a été modifiée."
     fi
 
     local response selected
@@ -237,7 +236,7 @@ cleanup() {
 
 on_interrupt() {
     printf '\nInterruption : les services déjà installés restent actifs.\n' >&2
-    printf 'Relancez install.sh quand vous voulez ; l état et les journaux sont intacts.\n' >&2
+    printf "Relancez install.sh quand vous voulez ; l'état et les journaux sont intacts.\n" >&2
     exit 130
 }
 
@@ -412,7 +411,10 @@ require_x86_64() {
 }
 
 # Refuse un port tenu par un autre processus, mais accepte ceux déjà tenus par
-# le service athena actif : c'est ce qui rend un re-run un no-op.
+# le service qui les possède : c'est ce qui rend un re-run un no-op.
+# 8765-8767 sont les Surfaces du Serveur (`athena.service`) ; 8768 est la page
+# du client, tenue par `athena-client.service` dans le gestionnaire --user de
+# l'utilisateur courant. Un Serveur actif ne réserve donc pas 8768.
 check_ports() {
     command -v ss >/dev/null 2>&1 \
         || die 1 "ss (iproute2) est introuvable : impossible de vérifier les ports 8765 à 8768."
@@ -421,16 +423,24 @@ check_ports() {
     listening="$(ss -ltn 2>/dev/null || true)"
     [[ -n "$listening" ]] || die 1 "ss n'a rendu aucune écoute : impossible de vérifier les ports."
 
-    local athena_active=0
+    local athena_active=0 client_active=0
     if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
         athena_active=1
+    fi
+    if systemctl --user is-active --quiet "${CLIENT_SERVICE_NAME%.service}" 2>/dev/null; then
+        client_active=1
     fi
 
     local port busy=""
     for port in "${MANAGED_PORTS[@]}"; do
         if printf '%s\n' "$listening" | awk 'NR > 1 { print $4 }' | grep -Eq "[:.]${port}\$"; then
-            if [[ "$athena_active" -eq 1 ]]; then
-                log "port $port déjà tenu par $SERVICE_NAME actif (re-run accepté)"
+            local owned=0
+            case "$port" in
+                8765|8766|8767) [[ "$athena_active" -eq 1 ]] && owned=1 ;;
+                8768) [[ "$client_active" -eq 1 ]] && owned=1 ;;
+            esac
+            if [[ "$owned" -eq 1 ]]; then
+                log "port $port déjà tenu par son service actif (re-run accepté)"
             else
                 busy="$busy $port"
             fi
@@ -454,10 +464,23 @@ fs_device() {
     df -Pk -- "$path" | awk 'NR == 2 { print $1 }'
 }
 
-# Au moins 2 Gio libres pour l'installation et l'état. Quand /opt et /var
-# partagent un système de fichiers, un seul pool les sert : il est vérifié une
-# fois contre le seuil, pas deux (on n'exige pas 4 Gio par double comptage).
+# Au moins 2 Gio libres pour l'installation et l'état, et 3 Gio dans TMPDIR :
+# l'archive est téléchargée et extraite dans `${TMPDIR:-/tmp}`, pas dans /opt
+# ni /var. Quand /opt et /var partagent un système de fichiers, un seul pool
+# les sert : il est vérifié une fois contre le seuil, pas deux (on n'exige pas
+# 4 Gio par double comptage).
 check_disk() {
+    local tmp_dir="${TMPDIR:-/tmp}"
+    local tmp_free
+    [[ -d "$tmp_dir" ]] \
+        || die 1 "répertoire temporaire introuvable : $tmp_dir. Définissez TMPDIR sur un répertoire existant ou laissez le défaut /tmp. Aucun fichier n'a été modifié."
+    tmp_free="$(free_kib "$tmp_dir")"
+    [[ "$tmp_free" =~ ^[0-9]+$ ]] \
+        || die 1 "impossible de lire l'espace libre dans le répertoire temporaire $tmp_dir."
+    if (( tmp_free < MIN_FREE_TMP_KIB )); then
+        die 1 "espace disque insuffisant dans le répertoire temporaire $tmp_dir : $(human_kib "$tmp_free") libres, 3 Gio requis pour télécharger et extraire l'archive. Aucun fichier n'a été modifié."
+    fi
+
     local opt_dev var_dev opt_free var_free
     opt_dev="$(fs_device /opt)"
     var_dev="$(fs_device /var)"
@@ -659,25 +682,30 @@ install_release() {
     if ! privileged_status "bascule du répertoire final vers $target" \
         mv -- "$staging" "$target"; then
         if (( had_previous == 1 )); then
-            sudo mv -- "$backup" "$target" >/dev/null 2>&1 || true
+            privileged_soft "restauration de la version précédente $RELEASE_VERSION" \
+                mv -- "$backup" "$target" || true
         fi
         die 2 "publication du répertoire de version $RELEASE_VERSION impossible."
     fi
 
     if ! privileged_status "création de l'environnement Python $target/venv (hors ligne)" \
         "$target/python/bin/python3.12" -m venv "$target/venv"; then
-        sudo rm -rf -- "$target" >/dev/null 2>&1 || true
+        privileged_soft "retrait du répertoire incomplet $target" \
+            rm -rf -- "$target" || true
         if (( had_previous == 1 )); then
-            sudo mv -- "$backup" "$target" >/dev/null 2>&1 || true
+            privileged_soft "restauration de la version précédente $RELEASE_VERSION" \
+                mv -- "$backup" "$target" || true
         fi
         die 2 "création du venv impossible (ensurepip absent de l'interpréteur autonome ?)."
     fi
     if ! privileged_status "installation du wheelhouse hors ligne (pip --no-index)" \
         "$target/venv/bin/python" -m pip install \
         --disable-pip-version-check --no-index --find-links "$target/wheelhouse" athena; then
-        sudo rm -rf -- "$target" >/dev/null 2>&1 || true
+        privileged_soft "retrait du répertoire incomplet $target" \
+            rm -rf -- "$target" || true
         if (( had_previous == 1 )); then
-            sudo mv -- "$backup" "$target" >/dev/null 2>&1 || true
+            privileged_soft "restauration de la version précédente $RELEASE_VERSION" \
+                mv -- "$backup" "$target" || true
         fi
         die 2 "installation du wheelhouse hors ligne impossible."
     fi
@@ -819,8 +847,8 @@ RestartSec=2
 UMask=0077
 ProtectSystem=strict
 ProtectHome=yes
-BindPaths=%h/.config/athena
-ReadWritePaths=%h/.config/athena
+BindPaths=-%h/.config/athena
+ReadWritePaths=-%h/.config/athena
 PrivateTmp=yes
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET
@@ -1023,8 +1051,10 @@ install_server() {
 }
 
 # Tronc commun du parcours normal et des no-op : santé, SPA, puis le mode
-# choisi. Le mode Console est le défaut (#221) ; `--headless` fait toute
-# l'Installation au terminal et ne passe jamais par `run_console_mode`.
+# choisi. Le mode Console est le défaut (#221) : il ouvre la Console avant
+# toute installation du client, puis c'est `run_console_mode` qui installe le
+# client retenu après l'attente. `--headless` (#222) fait toute l'Installation
+# au terminal et ne passe jamais par `run_console_mode`.
 finish_installation() {
     wait_for_health
     verify_spa
@@ -1033,9 +1063,6 @@ finish_installation() {
         run_headless_mode || status=$?
         print_summary
         exit "$status"
-    fi
-    if [[ "$WANT_CLIENT" -eq 1 ]]; then
-        install_client
     fi
     run_console_mode
 }
@@ -1063,7 +1090,7 @@ EOF
 # Crée le fichier de couplage privé (dossier 0700, fichier 0600). Un fichier
 # déjà présent est conservé : un re-run ne doit pas effacer un Jeton collé.
 write_client_coupling() {
-    local dir file temporary
+    local dir file
     dir="$(client_config_dir)"
     file="$dir/client.json"
 
@@ -1072,12 +1099,7 @@ write_client_coupling() {
         return 0
     fi
 
-    mkdir -p -- "$dir"
-    chmod 0700 "$dir"
-    temporary="$(mktemp "$dir/.client.XXXXXX")"
-    client_coupling_contents > "$temporary"
-    chmod 0600 "$temporary"
-    mv -- "$temporary" "$file"
+    atomic_private_file "$file" client_coupling_contents
     log "fichier de couplage créé (URL seule, aucun Jeton) : $file"
 }
 
@@ -1300,6 +1322,13 @@ run_console_mode() {
         die 3 "l'Installation n'est pas complète. Le service reste actif : reprenez l'Installation dans la Console ${CONSOLE_URL}/."
     fi
 
+    # Le client ne retarde jamais l'ouverture de la Console : il s'installe
+    # après l'attente, et seulement s'il est retenu et pas déjà présent (un
+    # re-run répare ainsi un client manquant).
+    if [[ "$WANT_CLIENT" -eq 1 && "$CLIENT_INSTALLED" -ne 1 ]]; then
+        install_client
+    fi
+
     if [[ "$CLIENT_INSTALLED" -eq 1 ]]; then
         open_url "${CLIENT_PAGE_URL}/" || true
         log "client desktop : ouvrez ${CLIENT_PAGE_URL}/ pour coupler le micro."
@@ -1390,6 +1419,17 @@ relax_cookie_jar() {
     mv -- "$temporary" "$jar"
 }
 
+# Interpréteur Python du release (venv de `current`), repli python3 de l'hôte.
+# Imprime son chemin, rend 1 s'il n'y en a aucun.
+release_python() {
+    local python_bin="${CURRENT_LINK}/venv/bin/python"
+    if [[ ! -x "$python_bin" ]]; then
+        python_bin="$(command -v python3 2>/dev/null || true)"
+    fi
+    [[ -n "$python_bin" && -x "$python_bin" ]] || return 1
+    printf '%s\n' "$python_bin"
+}
+
 # Lit un champ JSON avec le Python du release (repli python3, puis grep).
 # Imprime true/false pour les booléens ; rend 1 si le champ est absent ou nul.
 json_field() {
@@ -1398,11 +1438,8 @@ json_field() {
     local python_bin
     [[ -r "$file" ]] || return 1
 
-    python_bin="${CURRENT_LINK}/venv/bin/python"
-    if [[ ! -x "$python_bin" ]]; then
-        python_bin="$(command -v python3 2>/dev/null || true)"
-    fi
-    if [[ -n "$python_bin" && -x "$python_bin" ]]; then
+    python_bin="$(release_python 2>/dev/null || true)"
+    if [[ -n "$python_bin" ]]; then
         "$python_bin" - "$file" "$field" <<'PY'
 import json
 import sys
@@ -1449,11 +1486,8 @@ PY
 json_encode_text() {
     local value="$1"
     local python_bin
-    python_bin="${CURRENT_LINK}/venv/bin/python"
-    if [[ ! -x "$python_bin" ]]; then
-        python_bin="$(command -v python3 2>/dev/null || true)"
-    fi
-    if [[ -n "$python_bin" && -x "$python_bin" ]]; then
+    python_bin="$(release_python 2>/dev/null || true)"
+    if [[ -n "$python_bin" ]]; then
         printf '%s' "$value" \
             | "$python_bin" -c 'import json, sys; sys.stdout.write(json.dumps(sys.stdin.read()))'
         return
@@ -1468,40 +1502,56 @@ json_encode_text() {
     printf '"%s"' "$escaped"
 }
 
+# atomic_private_file <fichier> <fonction-productrice> [arguments…]
+# Crée le dossier à 0700, laisse la fonction écrire dans un temporaire privé,
+# puis remplace la destination atomiquement (fichier final en 0600).
+atomic_private_file() {
+    local file="$1"
+    shift
+    local dir temporary
+    dir="$(dirname -- "$file")"
+    mkdir -p -- "$dir"
+    chmod 0700 "$dir"
+    temporary="$(mktemp "$dir/.$(basename -- "$file").XXXXXX")"
+    "$@" > "$temporary"
+    chmod 0600 "$temporary"
+    mv -- "$temporary" "$file"
+}
+
+json_credentials_contents() {
+    local username="$1"
+    local password="$2"
+    printf '{"username":'
+    json_encode_text "$username"
+    printf ',"password":'
+    json_encode_text "$password"
+    printf '}\n'
+}
+
+json_value_contents() {
+    local value="$1"
+    printf '{"value":'
+    json_encode_text "$value"
+    printf '}\n'
+}
+
+json_client_token_contents() {
+    local name="$1"
+    printf '{"name":'
+    json_encode_text "$name"
+    printf ',"kind":"client"}\n'
+}
+
 write_json_credentials() {
-    local path="$1"
-    local username="$2"
-    local password="$3"
-    {
-        printf '{"username":'
-        json_encode_text "$username"
-        printf ',"password":'
-        json_encode_text "$password"
-        printf '}\n'
-    } > "$path"
-    chmod 0600 "$path"
+    atomic_private_file "$1" json_credentials_contents "$2" "$3"
 }
 
 write_json_value() {
-    local path="$1"
-    local value="$2"
-    {
-        printf '{"value":'
-        json_encode_text "$value"
-        printf '}\n'
-    } > "$path"
-    chmod 0600 "$path"
+    atomic_private_file "$1" json_value_contents "$2"
 }
 
 write_json_client_token() {
-    local path="$1"
-    local name="$2"
-    {
-        printf '{"name":'
-        json_encode_text "$name"
-        printf ',"kind":"client"}\n'
-    } > "$path"
-    chmod 0600 "$path"
+    atomic_private_file "$1" json_client_token_contents "$2"
 }
 
 prompt_username() {
@@ -1729,10 +1779,7 @@ json_token_ids() {
     local file="$1"
     local name="$2"
     local python_bin
-    python_bin="${CURRENT_LINK}/venv/bin/python"
-    if [[ ! -x "$python_bin" ]]; then
-        python_bin="$(command -v python3 2>/dev/null || true)"
-    fi
+    python_bin="$(release_python 2>/dev/null || true)"
     [[ -n "$python_bin" && -x "$python_bin" ]] || return 1
 
     "$python_bin" - "$file" "$name" <<'PY'
@@ -1800,24 +1847,20 @@ forge_client_token() {
 
 # Écrit le fichier de couplage complet (URL + Jeton) : dossier 0700, fichier
 # 0600, remplacement atomique. Le Jeton n'est jamais affiché.
+client_coupling_with_token_contents() {
+    local token="$1"
+    printf '{\n  "server_url": '
+    json_encode_text "$CLIENT_SERVER_URL"
+    printf ',\n  "access_token": '
+    json_encode_text "$token"
+    printf '\n}\n'
+}
+
 write_client_coupling_with_token() {
     local token="$1"
-    local dir file temporary
-    dir="$(client_config_dir)"
-    file="$dir/client.json"
-
-    mkdir -p -- "$dir"
-    chmod 0700 "$dir"
-    temporary="$(mktemp "$dir/.client.XXXXXX")"
-    {
-        printf '{\n  "server_url": '
-        json_encode_text "$CLIENT_SERVER_URL"
-        printf ',\n  "access_token": '
-        json_encode_text "$token"
-        printf '\n}\n'
-    } > "$temporary"
-    chmod 0600 "$temporary"
-    mv -- "$temporary" "$file"
+    local file
+    file="$(client_config_dir)/client.json"
+    atomic_private_file "$file" client_coupling_with_token_contents "$token"
     log "fichier de couplage écrit (URL et Jeton) : $file"
 }
 
@@ -2112,7 +2155,9 @@ download_file() {
 }
 
 default_archive_url() {
-    if [[ -n "$OPT_VERSION" ]]; then
+    # « latest » (insensible à la casse) n'est pas une version : c'est la
+    # convention d'URL de GitHub Releases, comme l'absence de --version.
+    if [[ -n "$OPT_VERSION" && "${OPT_VERSION,,}" != "latest" ]]; then
         printf '%s/download/%s/%s\n' "$RELEASES_BASE_URL" "$OPT_VERSION" "$ASSET_NAME"
     else
         printf '%s/latest/download/%s\n' "$RELEASES_BASE_URL" "$ASSET_NAME"

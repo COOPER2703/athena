@@ -28,12 +28,15 @@ readonly EXPECT_SCRIPT="/work/expect/server-ok.exp"
 readonly CLIENT_EXPECT_SCRIPT="/work/expect/client.exp"
 readonly CONSOLE_EXPECT_SCRIPT="/work/expect/console.exp"
 readonly HEADLESS_EXPECT_SCRIPT="/work/expect/headless.exp"
+readonly HEADLESS_LOGIN_EXPECT_SCRIPT="/work/expect/headless-login.exp"
 readonly LOG="/tmp/install.log"
 readonly CLIENT_LOG="/tmp/client.log"
 readonly CLIENT_LOG_NOGUI="/tmp/client-nogui.log"
 readonly CONSOLE_LOG="/tmp/console.log"
 readonly HEADLESS_LOG="/tmp/headless-invalid.log"
 readonly HEADLESS_LOG_COMPLETE="/tmp/headless-complete.log"
+readonly HEADLESS_LOGIN_LOG="/tmp/headless-login.log"
+readonly UPDATE_LOG="/tmp/update.log"
 readonly LIFECYCLE_EXPECT_SCRIPT="/work/expect/lifecycle.exp"
 readonly PURGE_EXPECT_SCRIPT="/work/expect/purge.exp"
 readonly LIFECYCLE_LOG="/tmp/lifecycle-uninstall.log"
@@ -46,9 +49,9 @@ readonly PURGE_LOG="/tmp/purge.log"
 readonly SCENARIO_MODE="${1:-all}"
 
 fail() {
-    printf 'ECHEC : %s\n' "$*" >&2
+    printf 'ÉCHEC : %s\n' "$*" >&2
     if [[ -f "$LOG" ]]; then
-        printf '\n--- sortie de l installateur ---\n' >&2
+        printf "\n--- sortie de l'installateur ---\n" >&2
         tail -n 120 "$LOG" >&2 || true
     fi
     exit 1
@@ -424,6 +427,92 @@ run_headless_scenarios() {
     assert_loopback
 }
 
+# --- Connexion --headless sur une instance existante ----------------------
+
+run_headless_login_scenario() {
+    log "headless (c) : connexion à l'instance existante, jamais de setup"
+    as_tester env DISPLAY=:0 expect -f "$HEADLESS_LOGIN_EXPECT_SCRIPT" \
+        "$ARCHIVE" "$HEADLESS_LOGIN_LOG" \
+        || fail "le scénario --headless de connexion à une instance existante a échoué."
+
+    assert_active
+    assert_health
+    assert_setup_required_false
+    assert_session_flag installation_complete true
+    grep -q "connexion réussie" "$HEADLESS_LOGIN_LOG" \
+        || fail "le journal de connexion --headless n'annonce pas la connexion réussie."
+    if grep -q "already_installed" "$HEADLESS_LOGIN_LOG"; then
+        fail "l'instance existante ne doit pas repasser par le setup (already_installed)."
+    fi
+    if grep -q "Clé maître" "$HEADLESS_LOGIN_LOG"; then
+        fail "une instance existante ne doit pas réafficher de clé maître."
+    fi
+}
+
+# --- Mise à jour vers une seconde version --------------------------------
+
+# Fabrique une seconde archive à partir de la première : seule VERSION change,
+# puis les sommes internes et le SHA256SUMS voisin sont recalculés. Le VERSION
+# de l'archive fait foi pour install.sh.
+make_next_archive() {
+    local next_version="$1"
+    local staging="/work/update-staging"
+    local destination="/work/update"
+
+    rm -rf -- "$staging"
+    mkdir -p -- "$staging" "$destination"
+    tar -xzf "$ARCHIVE" -C "$staging"
+
+    printf '%s\n' "$next_version" > "$staging/athena/VERSION"
+    (
+        cd "$staging/athena" \
+            && find . -type f ! -name SHA256SUMS -printf '%P\0' \
+            | LC_ALL=C sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+    )
+
+    rm -f -- "$destination/archive.tar.gz" "$destination/SHA256SUMS"
+    tar --sort=name --owner=0 --group=0 --numeric-owner \
+        -C "$staging" -czf "$destination/archive.tar.gz" athena
+    ( cd "$destination" && sha256sum archive.tar.gz > SHA256SUMS )
+    rm -rf -- "$staging"
+}
+
+run_update_scenario() {
+    local old_release next_version current
+
+    old_release="$(readlink -f /opt/athena/current)"
+    [[ -f "$old_release/VERSION" ]] \
+        || fail "VERSION introuvable dans la version active : $old_release."
+    next_version="$(tr -d '[:space:]' < "$old_release/VERSION")-next"
+    [[ -n "$next_version" && "$next_version" != "-next" ]] \
+        || fail "impossible de dériver une seconde version depuis $old_release/VERSION."
+
+    log "mise à jour : fabrication d'une seconde archive ($next_version)"
+    make_next_archive "$next_version"
+
+    log "mise à jour : installation de l'archive $next_version"
+    runuser -u tester -- expect -f "$EXPECT_SCRIPT" \
+        /work/update/archive.tar.gz "$UPDATE_LOG" \
+        || fail "la mise à jour vers $next_version a échoué."
+
+    assert_active
+    assert_health
+    assert_setup_required_false
+
+    current="$(readlink -f /opt/athena/current)"
+    [[ "$current" == "/opt/athena/releases/$next_version" ]] \
+        || fail "current devrait pointer /opt/athena/releases/$next_version, obtenu $current."
+    [[ -d "/opt/athena/releases/$next_version" ]] \
+        || fail "la nouvelle version $next_version est absente de releases/."
+    [[ -d "$old_release" ]] \
+        || fail "l'ancienne version $old_release doit subsister dans releases/."
+    [[ -f /var/lib/athena/master.key ]] \
+        || fail "la mise à jour doit conserver l'état (master.key absent)."
+    grep -q "version détectée : $next_version" "$UPDATE_LOG" \
+        || fail "le journal de mise à jour ne mentionne pas la version $next_version."
+}
+
 # --- Cycle de vie (#223) --------------------------------------------------
 
 assert_path_absent() {
@@ -531,6 +620,7 @@ run_lifecycle_scenarios() {
 [[ -f "$CLIENT_EXPECT_SCRIPT" ]] || fail "script expect absent : $CLIENT_EXPECT_SCRIPT."
 [[ -f "$CONSOLE_EXPECT_SCRIPT" ]] || fail "script expect absent : $CONSOLE_EXPECT_SCRIPT."
 [[ -f "$HEADLESS_EXPECT_SCRIPT" ]] || fail "script expect absent : $HEADLESS_EXPECT_SCRIPT."
+[[ -f "$HEADLESS_LOGIN_EXPECT_SCRIPT" ]] || fail "script expect absent : $HEADLESS_LOGIN_EXPECT_SCRIPT."
 [[ -f "$LIFECYCLE_EXPECT_SCRIPT" ]] || fail "script expect absent : $LIFECYCLE_EXPECT_SCRIPT."
 [[ -f "$PURGE_EXPECT_SCRIPT" ]] || fail "script expect absent : $PURGE_EXPECT_SCRIPT."
 
@@ -653,7 +743,7 @@ complete_installation_in_background() {
         sleep 1
     done
     [[ -e /tmp/console-waiting ]] || {
-        printf 'ECHEC : console.exp n a pas signalé l attente.\n' >&2
+        printf "ÉCHEC : console.exp n'a pas signalé l'attente.\n" >&2
         return 1
     }
 
@@ -728,9 +818,11 @@ run_client_scenarios
 # --- Mode --headless (#222) ----------------------------------------------
 
 run_headless_scenarios
+run_headless_login_scenario
+run_update_scenario
 
 distro_id="inconnue"
 if [[ -r /etc/os-release ]]; then
     distro_id="$(. /etc/os-release && printf '%s' "${ID:-inconnue}")"
 fi
-log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence, client et --headless vérifiés (cycle de vie relancé après le boot)"
+log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence, client, --headless, connexion existante et mise à jour vérifiés (cycle de vie relancé après le boot)"

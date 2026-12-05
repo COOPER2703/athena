@@ -6,8 +6,10 @@ conteneur privilégié avec systemd, y exécute les scénarios de
 ``run-in-container.sh`` sur une archive **réelle** (``--archive`` ou
 ``ATHENA_E2E_ARCHIVE``), simule un redémarrage de la machine, puis nettoie.
 Les scénarios couvrent l'installation, le mode Console, le client desktop,
-l'Installation ``--headless`` (#222) et le cycle de vie (#223) : ``--uninstall``,
-réinstallation sans nouvelle Installation, ``--purge`` refusée puis confirmée.
+l'Installation ``--headless`` (#222), la connexion ``--headless`` sur une
+instance existante, la mise à jour vers une seconde version et le cycle de vie
+(#223) : ``--uninstall``, réinstallation sans nouvelle Installation, ``--purge``
+refusée puis confirmée.
 
 Les deux distributions passent **exactement les mêmes assertions** : seul
 l'image et les noms de conteneurs changent. ``--distro both`` exécute Debian
@@ -233,7 +235,7 @@ def copy_harness(distro: Distro, archive: Path) -> None:
 def run_main_scenario(distro: Distro) -> None:
     log(
         "scénarios : refus, installation, loopback, Compte, mode Console, "
-        "seconde passe, client, --headless",
+        "seconde passe, client, --headless, connexion existante, mise à jour",
         distro,
     )
     docker("exec", distro.container, "bash", "/work/run-in-container.sh")

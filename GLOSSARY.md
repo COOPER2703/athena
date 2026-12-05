@@ -270,6 +270,23 @@ subsiste et Athena ne peut ni parler ni être jointe. Le premier visiteur devien
 propriétaire : aucune preuve d'installation n'est exigée (ADR-0026).
 _Avoid_: setup, onboarding, première configuration, wizard
 
+### Exploitation
+
+**Déploiement local**:
+Le mode d'exploitation d'un poste personnel : une archive autonome
+`athena-linux-x86_64.tar.gz`, le Serveur sous un Compte système démarré au boot par
+`systemd`, et le client desktop sous l'Utilisateur dans une unité `systemd --user`, sans
+conteneur sur le poste. Se distingue de l'**Image Docker**, qui reste le chemin du VPS, et
+de l'installation manuelle depuis les sources.
+_Avoid_: déploiement Docker, installation locale, install manuelle
+
+**Compte système**:
+Le compte Unix sans login (`athena`, home `/var/lib/athena`, shell `nologin`) sous lequel
+tourne le Serveur. Il ne voit ni le home de l'Utilisateur ni ses clés, et n'a aucun accès à
+PipeWire ; il se distingue de l'**Utilisateur** (qui possède le client desktop) et du
+**Compte** (l'identité d'accès à la Console).
+_Avoid_: utilisateur système, service account, compte utilisateur
+
 ### Clients
 
 **Client actif**:
@@ -281,6 +298,13 @@ _Avoid_: Client principal, master
 Un Client connecté au serveur mais sans Session en cours. Peut exécuter ses propres Tools
 sur demande du serveur, même quand un autre Client est actif.
 _Avoid_: Client inactif, pair
+
+**Capacité client**:
+Une action locale nommée qu'un Tool du Serveur peut demander au client desktop — ouvrir une
+URL, contrôler la lecture — avec une entrée typée et bornée, un handler unique et un effet
+décrit. La liste est fermée et déclarée dans le client ; une Capacité ne prend jamais une
+commande, un script ou un chemin de programme (ADR-0030). En v1, la liste est vide.
+_Avoid_: permission, capability, commande, shell
 
 ### Mémoire
 

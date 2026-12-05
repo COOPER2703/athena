@@ -87,7 +87,7 @@ expect {
     }
     eof {}
     timeout {
-        puts stderr "ECHEC : install.sh --headless n'a pas terminé dans le délai imparti."
+        puts stderr "ÉCHEC : install.sh --headless n'a pas terminé dans le délai imparti."
         exit 1
     }
 }
@@ -96,7 +96,7 @@ set result [wait]
 set code [lindex $result 3]
 
 if {$code != $expected} {
-    puts stderr "ECHEC : install.sh --headless a rendu le code $code (attendu $expected)."
+    puts stderr "ÉCHEC : install.sh --headless a rendu le code $code (attendu $expected)."
     exit 1
 }
 
