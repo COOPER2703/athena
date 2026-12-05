@@ -31,6 +31,13 @@ expect {
         send "1\r"
         exp_continue
     }
+    # Mode Console par défaut (#221) : ce scénario de #219 précède la
+    # création du Compte, l'Installation n'est donc pas complète. Entrée
+    # explicite pour rendre la main sans attendre les 30 minutes.
+    -re {attente de la fin de l'Installation} {
+        send "\r"
+        exp_continue
+    }
     eof {}
     timeout {
         puts stderr "ECHEC : install.sh n'a pas terminé dans le délai imparti."

@@ -69,8 +69,19 @@ Installation réelle, pilotée par `expect` en tant qu'utilisateur `tester`
 - `/opt/athena/current` pointe une version de `releases/` avec `venv`,
   `bin/athena-server`, `web/dist` et `plugins` ;
 - `POST /api/setup` crée le Compte et `setup_required` passe à `false` ;
-- avec un drop-in `GEMINI_API_KEY` factice, les ports 8765, 8766 et 8767 ne
-  sont liés qu'en loopback ;
+- le **mode Console** (défaut, #221) est exercé par `expect/console.exp` : la
+  Console est ouverte (faux `xdg-open`, URL dans `/tmp/opened-urls`) **avant**
+  la complétion, le script attend sans recevoir d'Entrée, le harnais complète
+  l'Installation par l'API (drop-in `GEMINI_API_KEY` factice + redémarrage),
+  la boucle détecte `installation_complete`, puis la page du client
+  (`8768`) est ouverte et le rappel « Réglages → Jetons d'accès / collez »
+  apparaît ;
+- `server-ok.exp` et `client.exp` envoient une **Entrée** si l'attente du mode
+  Console apparaît : le chemin « Installation explicitement passée » est donc
+  aussi exercé par un vrai pty. Le **timeout** (code 3) est couvert par les
+  tests sourcés de `e2e/install/tests/test_console_static.py`, avec
+  `ATHENA_CONSOLE_TIMEOUT_SECONDS` et `ATHENA_CONSOLE_POLL_SECONDS` réduits ;
+- avec ce drop-in, les ports 8765, 8766 et 8767 ne sont liés qu'en loopback ;
 - un **second passage** de `install.sh` est un no-op (même version, service
   actif, Compte conservé) ;
 - après `docker restart`, le service remonte seul et `/healthz` répond encore.
