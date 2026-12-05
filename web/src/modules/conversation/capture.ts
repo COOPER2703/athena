@@ -10,6 +10,8 @@
  * Ce module touche au DOM : la machine à états, elle, reste pure (`voice.ts`).
  */
 
+import { resumeAudioContext } from "./audioContext";
+
 /** Code stable d'un échec de capture, traduit par `describeCode`. */
 export type CaptureFailureCode =
   | "microphone_denied"
@@ -36,6 +38,13 @@ export interface VoiceCapture {
   readonly stream: MediaStream;
   /** Niveau RMS entre 0 et 1, ou `null` si l'analyse n'est pas disponible. */
   readLevel(): number | null;
+  /** Le contexte traite-t-il réellement l'audio ? Faux tant qu'il est suspendu. */
+  ready(): boolean;
+  /**
+   * Reprend un contexte suspendu faute de geste. À appeler depuis un geste ;
+   * rend `true` quand le contexte tourne réellement.
+   */
+  resume(): Promise<boolean>;
   /** Coupe les pistes, déconnecte le graphe et ferme le contexte. Idempotent. */
   stop(): void;
 }
@@ -50,6 +59,116 @@ export interface VoiceCaptureOptions {
    * permission asynchrone ; le préparer au tap garde le geste valable.
    */
   context?: AudioContext | null;
+  /**
+   * Flux micro déjà acquis, par exemple par la vérification préalable d'un
+   * Lancement vocal. Fourni, il évite une seconde demande de permission ; la
+   * capture en devient propriétaire et le coupe avec `stop()` ou en cas
+   * d'échec.
+   */
+  stream?: MediaStream | null;
+}
+
+/** Délai maximal accordé à `getUserMedia` pour rendre la main. */
+export const MICROPHONE_TIMEOUT_MS = 10_000;
+
+/**
+ * Délai maximal accordé à la reprise d'un contexte de capture.
+ *
+ * Sans geste, `resume()` peut rester en suspens : la session démarre quand même
+ * et le contexte se reprendra au premier geste.
+ */
+export const CONTEXT_RESUME_TIMEOUT_MS = 1_000;
+
+const MICROPHONE_CONSTRAINTS: MediaStreamConstraints = {
+  audio: {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+  },
+};
+
+/**
+ * Demande le micro sans borne, pour le geste manuel.
+ *
+ * Le navigateur peut afficher sa demande de permission aussi longtemps que
+ * l'utilisateur hésite : un démarrage manuel attend cette réponse, comme avant
+ * le Lancement vocal. Seul l'essai automatique borne l'attente.
+ */
+async function requestMicrophone(): Promise<MediaStream> {
+  if (
+    typeof navigator === "undefined" ||
+    navigator.mediaDevices === undefined ||
+    typeof navigator.mediaDevices.getUserMedia !== "function"
+  ) {
+    throw new CaptureError("voice_unsupported");
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia(MICROPHONE_CONSTRAINTS);
+  } catch (reason) {
+    throw new CaptureError(getUserMediaFailure(reason));
+  }
+}
+
+/**
+ * Acquiert le micro **avant** l'ouverture de la WebSocket vocale.
+ *
+ * L'attente est bornée : un navigateur qui ne répond jamais ne doit pas laisser
+ * le Lancement vocal en préparation éternelle. Un flux qui arrive après le
+ * délai ou une annulation est coupé aussitôt, pour ne pas laisser une piste
+ * ouverte.
+ */
+export async function acquireMicrophone(
+  timeoutMs: number = MICROPHONE_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<MediaStream> {
+  if (signal?.aborted === true) {
+    throw new CaptureError("microphone_unavailable");
+  }
+
+  let abandoned = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  const request = requestMicrophone();
+  // Un flux rendu trop tard ne doit pas rester capté en arrière-plan.
+  void request
+    .then((stream) => {
+      if (abandoned) {
+        stopStream(stream);
+      }
+    })
+    .catch(() => undefined);
+
+  try {
+    return await Promise.race([
+      request,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          abandoned = true;
+          reject(new CaptureError("microphone_unavailable"));
+        }, timeoutMs);
+        if (signal !== undefined) {
+          onAbort = () => {
+            abandoned = true;
+            reject(new CaptureError("microphone_unavailable"));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } catch (reason) {
+    if (reason instanceof CaptureError) {
+      throw reason;
+    }
+    throw new CaptureError(getUserMediaFailure(reason));
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (signal !== undefined && onAbort !== null) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 /**
@@ -127,19 +246,21 @@ export async function startCapture(
     throw new CaptureError("voice_unsupported");
   }
 
+  const providedStream = options.stream ?? null;
   let stream: MediaStream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-      },
-    });
-  } catch (reason) {
-    releaseCaptureContext(provided);
-    throw new CaptureError(getUserMediaFailure(reason));
+  if (providedStream !== null) {
+    stream = providedStream;
+  } else {
+    try {
+      // Démarrage manuel : la permission peut rester ouverte sans limite.
+      stream = await requestMicrophone();
+    } catch (reason) {
+      releaseCaptureContext(provided);
+      if (reason instanceof CaptureError) {
+        throw reason;
+      }
+      throw new CaptureError(getUserMediaFailure(reason));
+    }
   }
 
   let context: AudioContext | null = provided;
@@ -149,9 +270,7 @@ export async function startCapture(
       return;
     }
     streamEnded = true;
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
+    stopStream(stream);
   };
 
   try {
@@ -171,8 +290,10 @@ export async function startCapture(
     }
     if (context.state === "suspended") {
       // Le tap d'origine est encore proche : la reprise explicite évite un
-      // contexte muet sur les navigateurs qui suspendent à la création.
-      await context.resume().catch(() => undefined);
+      // contexte muet sur les navigateurs qui suspendent à la création. Sans
+      // geste, la promesse peut rester en suspens : on borne, la session
+      // démarrera et le premier geste reprendra le contexte.
+      await resumeAudioContext(context, CONTEXT_RESUME_TIMEOUT_MS);
     }
 
     const source = context.createMediaStreamSource(stream);
@@ -219,6 +340,12 @@ export async function startCapture(
 
     return {
       stream,
+      ready(): boolean {
+        return activeContext.state === "running";
+      },
+      async resume(): Promise<boolean> {
+        return resumeAudioContext(activeContext, CONTEXT_RESUME_TIMEOUT_MS);
+      },
       readLevel(): number | null {
         if (stopped || analyser === null || samples === null) {
           return null;
@@ -260,6 +387,13 @@ export async function startCapture(
       throw reason;
     }
     throw new CaptureError("audio_worklet_failed");
+  }
+}
+
+/** Coupe toutes les pistes d'un flux sans supposer qu'il en possède. */
+function stopStream(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
+    track.stop();
   }
 }
 

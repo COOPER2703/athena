@@ -60,6 +60,12 @@ pas encore constatée), un second onglet reste refusé. Le serveur y héberge un
 (`CLIENT_GONE`, `COMPLETED`, `TIMEOUT`), et se refuse à préempter la Session d'un autre
 Client (`session_busy`) ou un Tour (`tour_busy`).
 
+Un lien `/conversation?voice=1` exprime un **Lancement vocal** one-shot, sans jeton ni
+endpoint : la Console le retire de l'URL, relit l'occupation, vérifie lecture et micro avant
+d'ouvrir la WebSocket, puis affiche « Touchez pour parler » ou « Athena est occupée » si elle
+ne peut pas démarrer. Le raccourci iPhone et son équivalent HTTPS sont décrits dans
+`docs/raccourci-vocal-iphone.md` (ADR-0027).
+
 Le Webhook reste séparé (`ATHENA_WEBHOOK_ENABLED`, `ATHENA_WEBHOOK_HOST`,
 `ATHENA_WEBHOOK_PORT`, `127.0.0.1:8766` par défaut). Le contrat JSON de la Console
 commence par `GET /api/status` ; le front vit dans `web/` et n'est pas requis pour que
@@ -324,12 +330,15 @@ longueur minimale lue depuis `/api/session` ; les autres navigateurs sont décon
 
 ### Parcours navigateur (E2E)
 
-Quatre parcours Playwright ferment le filet de la Console. Ils tournent sur le **build réel**
+Six parcours Playwright ferment le filet de la Console. Ils tournent sur le **build réel**
 (`web/dist`) servi par le serveur du seam partagé (`server/tests/server_harness.py`), avec
 un faux modèle injecté : Installation jusqu'à la Conversation, connexion puis un Tour texte
-avec audio et interruption, un réglage appliqué jusqu'au redémarrage, et enfin la
-conversation vocale avec un micro simulé. Aucun secret réel et aucun réseau externe : le
-validateur de Secrets et le modèle sont ceux du harnais.
+avec audio et interruption, un réglage appliqué jusqu'au redémarrage, la conversation
+vocale avec un micro simulé, puis les deux parcours du **Lancement vocal** — auto-démarrage,
+repli gestuel, occupation, non-préemption et abandon à la navigation (`voiceLaunch`), et
+traversée de l'écran de connexion ainsi qu'ignorance pendant l'Installation
+(`voiceLaunchLogin`). Aucun secret réel et aucun réseau externe : le validateur de Secrets
+et le modèle sont ceux du harnais.
 
 - `make e2e` construit la SPA, démarre un serveur de test isolé (répertoire temporaire,
   ports éphémères, clé Gemini factice) et lance Playwright depuis `web/`.

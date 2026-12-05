@@ -133,3 +133,87 @@ qu'une conversation vocale a besoin d'une Session — et donc d'un Client.
   identité distincte.
 - Aucun appel de Tool client n'existe encore côté transport : le Client Console n'en reçoit
   pas, et cette décision n'en crée pas.
+
+## Amendement : démarrage automatique depuis un lien
+
+Un lien peut exprimer l'intention d'ouvrir une conversation vocale sans tap préalable :
+`/conversation?voice=1`. Sur iPhone, le raccourci ouvre
+`webapp://athena/conversation?voice=1` ; l'équivalent HTTPS
+`https://<hôte>/conversation?voice=1` sert au bureau et aux tests. Le mode d'emploi vit dans
+`docs/raccourci-vocal-iphone.md`.
+
+### Une intention, pas un credential
+
+Le paramètre est page-scoped et sans rapport avec le réglage « voix » des Réglages. Il
+n'exprime qu'une intention : le **Ticket Console**, la permission du navigateur et la
+vérification préalable gardent seuls l'autorité. Aucun Jeton, aucun endpoint et aucun drapeau
+serveur ne sont ajoutés ; n'importe quel lien peut demander le lancement, mais pas obtenir une
+Session sans ces conditions.
+
+`voice=1` est lu une fois puis retiré de l'URL par un remplacement d'historique, en
+préservant les autres paramètres et l'ancre. La valeur reste statique : relancer le raccourci
+réajoute le paramètre et produit une nouvelle intention ; un rechargement ou un retour
+arrière ne relance rien. La redirection de `/` vers `/conversation` ne conserve pas la query,
+donc le lien doit viser `/conversation?voice=1`.
+
+### Contrainte iOS et promesse tenue
+
+iOS WebKit exige souvent un geste utilisateur pour `getUserMedia` comme pour démarrer
+l'audio. Même permission micro accordée, un démarrage automatique peut être refusé ou rester
+muet : il n'est **jamais garanti**. L'interface ne prétend pas qu'une Session a démarré avant
+la trame `ready`, et aucun Client Console n'est créé tant que la préparation n'a pas abouti.
+
+### Vérification préalable et règle audio
+
+Après le premier chargement du Journal — dont l'identifiant maximal fixe le repère de départ,
+comme au démarrage manuel — le lancement relit l'occupation réelle, puis tente en parallèle la
+reprise de la lecture et l'acquisition du micro avec une attente bornée (10 s). La lecture
+n'est **pas** un préalable : un navigateur de bureau qui la retient faute de geste laisse
+néanmoins ouvrir le micro, et la session démarre. Seul un micro réellement indisponible
+(permission refusée, appareil absent, iOS sans geste) mène au repli. Une erreur de Journal mène
+au repli plutôt qu'à un repère hasardeux.
+
+Les reprises de contexte sont elles aussi bornées : un `resume()` qui reste en suspens ne
+bloque ni la session ni le rendu. Quand la lecture ou la capture reste suspendue, la barre
+vocale affiche une invite discrète « Activer le son » — jamais le ton d'un avertissement — et
+le premier geste n'importe où sur la page reprend les deux contextes, sans redemander le micro
+ni rouvrir de WebSocket.
+
+L'acquisition du micro est donc anticipée pour l'essai automatique, mais **aucune trame audio
+n'est envoyée avant `ready`** : la règle « le micro n'émet qu'après `ready` » reste vraie pour
+le transport. Le démarrage manuel garde le geste comme déblocage immédiat de la lecture et de
+la capture.
+
+### Repli gestuel
+
+Si la préparation du micro échoue pour une cause qu'un geste peut corriger — micro refusé ou
+indisponible, page passée en arrière-plan, Journal illisible —, un écran plein « Touchez pour
+parler » l'explique et propose un grand bouton « Parler ». Une lecture simplement suspendue ne
+passe plus par cet écran : la session démarre et l'invite « Activer le son » suffit. Le tap du
+repli emprunte le démarrage gestuel ordinaire, jamais le chemin automatique qui vient
+d'échouer ; « Continuer en texte » ou Échap referme l'écran. Un navigateur sans voix ou un
+contexte non sécurisé ne passe pas par ce repli : l'avertissement de refus existant s'affiche,
+car un tap ne peut pas corriger la cause.
+
+### Occupation et non-préemption
+
+Avant toute demande de micro, le lancement relit l'occupation : si un autre Client tient une
+Session ou si un Tour texte répond, un écran plein « Athena est occupée » s'affiche, sans
+micro ni WebSocket. « Réessayer » relit l'occupation réelle et, si Athena est libre, emprunte
+le démarrage gestuel ; il ne préempte jamais. La Session d'un autre Client reste intacte et
+le Diagnostic ne montre aucun Client Console.
+
+### Visibilité et arrière-plan
+
+Aucune vérification préalable ni demande de micro n'a lieu tant que la page est masquée. Si
+elle passe en arrière-plan pendant la préparation, les ressources sont libérées et le
+lancement est abandonné. Quitter la Conversation pendant la préparation l'abandonne de la
+même façon : le flux micro et le contexte de lecture préparés sont libérés, et aucune
+WebSocket vocale ne s'ouvre hors écran.
+
+### Connexion et Installation
+
+L'intention survit à l'écran de connexion par le `from` existant, qui conserve le chemin et
+la query : après connexion, elle est consommée une fois et produit le démarrage ou le repli.
+Pendant l'Installation, le lien est ignoré : la Conversation reste l'écran désactivé existant,
+aucun micro n'est demandé et aucune intention ne reste en attente.

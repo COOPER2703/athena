@@ -1,6 +1,23 @@
 import { describe, expect, it } from "vitest";
 
-import { voiceSessionActive } from "./voiceSession";
+import { sessionOccupied, voiceSessionActive } from "./voiceSession";
+
+describe("sessionOccupied", () => {
+  it("bloque dès qu'un Tour ou une Session n'est plus au Repos", () => {
+    expect(sessionOccupied({ session: { state: "LiveActive" } })).toBe(true);
+    expect(
+      sessionOccupied({ session: { state: "SessionVisible", session_id: "abc" } }),
+    ).toBe(true);
+    expect(sessionOccupied({ session: { state: "LiveConnecting" } })).toBe(true);
+  });
+
+  it("laisse le lancement partir depuis le Repos seulement", () => {
+    expect(sessionOccupied({ session: { state: "Idle" } })).toBe(false);
+    expect(sessionOccupied({ session: {} })).toBe(false);
+    expect(sessionOccupied({})).toBe(false);
+    expect(sessionOccupied(null)).toBe(false);
+  });
+});
 
 describe("voiceSessionActive", () => {
   it("reconnaît une Session vocale en cours", () => {

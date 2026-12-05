@@ -12,11 +12,14 @@ import {
 import { describeCode } from "../../api/errors";
 import { connectVoice, type VoiceConnection } from "../../api/voice";
 import {
+  acquireMicrophone,
   CaptureError,
+  MICROPHONE_TIMEOUT_MS,
   prepareCaptureContext,
   releaseCaptureContext,
   startCapture,
   voiceSupport,
+  type CaptureFailureCode,
   type VoiceCapture,
 } from "./capture";
 import { useAudioPlayer } from "./useAudioPlayer";
@@ -29,6 +32,22 @@ import {
   type VoiceState,
 } from "./voice";
 
+/** Résultat d'un démarrage automatique, sans geste de l'utilisateur. */
+export type AutomaticVoiceStart =
+  | { status: "started" }
+  /** Lecture ou micro indisponible : rien n'a été créé, le repli peut agir. */
+  | { status: "blocked" }
+  /** Navigateur non supporté ou contexte non sûr : le refus existant est affiché. */
+  | { status: "unsupported"; code: CaptureFailureCode };
+
+/**
+ * Délai maximal accordé à la reprise de la lecture avant d'ouvrir la session.
+ *
+ * Sans geste, un navigateur peut laisser `resume()` en suspens. Le lancement ne
+ * doit pas rester bloqué : la session démarre et un geste débloquera le son.
+ */
+const PLAYBACK_PREPARE_TIMEOUT_MS = 1_200;
+
 /** Ce que la coquille et la Conversation consomment de la voix. */
 export interface VoiceConversation {
   state: VoiceState;
@@ -38,6 +57,18 @@ export interface VoiceConversation {
    * sert pour ne pas confondre une parole ancienne avec un mot en direct.
    */
   start(baselineId: number): void;
+  /**
+   * Démarre sans geste : vérifie la lecture, acquiert le micro et ouvre le
+   * graphe de capture **avant** toute WebSocket. Un échec ne crée aucun Client
+   * Console ni Session ; le repli gestuel garde la main.
+   *
+   * `signal` abandonne une préparation en cours — navigation hors de la
+   * Conversation, démontage — en libérant flux, capture et lecture.
+   */
+  startAutomatically(
+    baselineId: number,
+    signal?: AbortSignal,
+  ): Promise<AutomaticVoiceStart>;
   /** La croix termine et rend la barre de saisie. */
   stop(): void;
   /** « Reprendre » après une coupure, avec le micro déjà ouvert. */
@@ -48,6 +79,13 @@ export interface VoiceConversation {
   settle(drop: number): void;
   /** Niveau RMS du micro pour l'onde, ou `null` si l'analyse est indisponible. */
   getLevel(): number | null;
+  /**
+   * Vrai quand le navigateur retient la lecture ou le micro faute de geste.
+   * La session tourne quand même ; un tap débloque le son et la capture.
+   */
+  needsGesture: boolean;
+  /** Depuis un geste : reprend la lecture et la capture suspendues. */
+  enableAudio(): void;
 }
 
 const VoiceContext = createContext<VoiceConversation | null>(null);
@@ -74,6 +112,7 @@ export function VoiceProvider({
   children: ReactNode;
 }) {
   const [state, setState] = useState<VoiceState>(idleVoice);
+  const [needsGesture, setNeedsGesture] = useState(false);
   const stateRef = useRef<VoiceState>(state);
   const socketRef = useRef<VoiceConnection | null>(null);
   const socketReadyRef = useRef(false);
@@ -134,6 +173,7 @@ export function VoiceProvider({
       player.stop();
       stopCapture();
       releasePrepared();
+      setNeedsGesture(false);
       apply(event);
     },
     [apply, clearReconnect, closeSocket, player, releasePrepared, stopCapture],
@@ -181,10 +221,20 @@ export function VoiceProvider({
   );
 
   const openSocket = useCallback(
-    (mode: "start" | "reconnect") => {
+    (mode: "start" | "reconnect", preparedGeneration?: number) => {
       clearReconnect();
-      closeSocket();
-      const generation = generationRef.current;
+      let generation: number;
+      if (preparedGeneration === undefined) {
+        closeSocket();
+        generation = generationRef.current;
+      } else {
+        // Le Lancement vocal a déjà préparé micro et capture sous cette
+        // génération : la conserver, sinon les trames seraient ignorées.
+        if (preparedGeneration !== generationRef.current) {
+          return;
+        }
+        generation = preparedGeneration;
+      }
 
       const connection = connectVoice({
         onReady: () => {
@@ -302,6 +352,7 @@ export function VoiceProvider({
     closeSocket();
     stopCapture();
     releasePrepared();
+    setNeedsGesture(false);
     const support = voiceSupport();
     if (!support.ok) {
       // Une tentative qui échoue avant le socket laisse la barre de saisie et
@@ -332,6 +383,172 @@ export function VoiceProvider({
     releasePrepared,
     stopCapture,
   ]);
+
+  /**
+   * Étapes 1 et 2 du démarrage automatique : lecture et capture, en parallèle.
+   *
+   * La lecture n'est plus un préalable : si le navigateur la retient faute de
+   * geste, le micro s'ouvre quand même et la session démarre. L'appelant sait
+   * alors proposer un geste discret au lieu du repli. Un échec du micro rend
+   * `null` après avoir libéré flux, contexte et capture ; la WebSocket n'est
+   * jamais touchée ici, donc aucun Client Console ni Session n'est créé.
+   */
+  const prepareAutomaticAudio = useCallback(
+    async (
+      generation: number,
+      signal: AbortSignal | undefined,
+      abandoned: () => boolean,
+    ): Promise<{ capture: VoiceCapture; playbackReady: boolean } | null> => {
+      const playback = player.prepare(PLAYBACK_PREPARE_TIMEOUT_MS);
+      const context = prepareCaptureContext();
+      let stream: MediaStream;
+      try {
+        stream = await acquireMicrophone(MICROPHONE_TIMEOUT_MS, signal);
+      } catch {
+        releaseCaptureContext(context);
+        return null;
+      }
+      if (abandoned()) {
+        stopTracks(stream);
+        releaseCaptureContext(context);
+        return null;
+      }
+
+      try {
+        const capture = await startCapture({
+          stream,
+          context,
+          onFrame: (pcm) => {
+            if (
+              generation !== generationRef.current ||
+              !socketReadyRef.current
+            ) {
+              return;
+            }
+            socketRef.current?.send(pcm);
+          },
+        });
+        if (abandoned()) {
+          capture.stop();
+          return null;
+        }
+        const playbackReady = await playback;
+        if (abandoned()) {
+          capture.stop();
+          return null;
+        }
+        return { capture, playbackReady };
+      } catch {
+        // `startCapture` a déjà coupé le flux et fermé le contexte fournis.
+        return null;
+      }
+    },
+    [player],
+  );
+
+  const startAutomatically = useCallback(
+    async (
+      baselineId: number,
+      signal?: AbortSignal,
+    ): Promise<AutomaticVoiceStart> => {
+      if (!active || voiceBarVisible(stateRef.current.phase)) {
+        return { status: "blocked" };
+      }
+      if (signal?.aborted === true) {
+        return { status: "blocked" };
+      }
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return { status: "blocked" };
+      }
+      // Un départ neuf repart d'un micro propre, exactement comme le tap.
+      clearReconnect();
+      closeSocket();
+      stopCapture();
+      releasePrepared();
+      setNeedsGesture(false);
+      const support = voiceSupport();
+      if (!support.ok) {
+        // Un navigateur incapable de voix garde l'avertissement existant : le
+        // repli gestuel ne pourrait pas le corriger.
+        apply({ type: "start", baselineId });
+        finish({
+          type: "refused",
+          code: support.code,
+          message: describeCode(support.code),
+        });
+        return { status: "unsupported", code: support.code };
+      }
+
+      // Cette génération couvre la préparation **et** la WebSocket qui suivra :
+      // une trame du micro n'est envoyée qu'après `ready`.
+      const generation = generationRef.current;
+      // Le signal d'abandon et la génération disent la même chose : quitter la
+      // Conversation ou passer en arrière-plan doit faire échouer chaque étape.
+      const abandoned = () =>
+        signal?.aborted === true ||
+        !active ||
+        generation !== generationRef.current;
+
+      // Passer en arrière-plan pendant la préparation abandonne le lancement :
+      // aucune ressource ne doit rester ouverte pour un onglet masqué.
+      const abandonWhenHidden = () => {
+        if (document.visibilityState === "hidden") {
+          generationRef.current += 1;
+        }
+      };
+      document.addEventListener("visibilitychange", abandonWhenHidden);
+      let preparationStarted = false;
+      let started = false;
+      try {
+        preparationStarted = true;
+        const prepared = await prepareAutomaticAudio(
+          generation,
+          signal,
+          abandoned,
+        );
+        if (prepared === null || abandoned()) {
+          prepared?.capture.stop();
+          return { status: "blocked" };
+        }
+        const { capture, playbackReady } = prepared;
+        if (!capture.ready() && isIOSLike()) {
+          // iOS n'accorde pas le micro sans geste : un contexte suspendu là-bas
+          // n'est pas un simple manque de son, c'est un lancement impossible.
+          capture.stop();
+          return { status: "blocked" };
+        }
+        captureRef.current = capture;
+
+        // La session part même si la lecture est retenue : c'est le geste qui
+        // la débloquera, sans redemander le micro ni rouvrir de WebSocket.
+        player.unlock();
+        setNeedsGesture(!playbackReady || !capture.ready());
+        apply({ type: "start", baselineId });
+        openSocket("start", generation);
+        started = true;
+        return { status: "started" };
+      } finally {
+        document.removeEventListener("visibilitychange", abandonWhenHidden);
+        // Un abandon ne doit pas condamner la lecture : `release` ferme le
+        // contexte préparé, une reprise manuelle en recréera un.
+        if (preparationStarted && !started) {
+          player.release();
+        }
+      }
+    },
+    [
+      active,
+      apply,
+      clearReconnect,
+      closeSocket,
+      finish,
+      openSocket,
+      player,
+      prepareAutomaticAudio,
+      releasePrepared,
+      stopCapture,
+    ],
+  );
 
   const resume = useCallback(() => {
     if (!active || stateRef.current.phase !== "interrupted") {
@@ -378,6 +595,45 @@ export function VoiceProvider({
   const getLevel = useCallback((): number | null => {
     return captureRef.current?.readLevel() ?? null;
   }, []);
+
+  /**
+   * Reprise depuis un geste : la lecture et la capture suspendues repartent.
+   *
+   * `prepare` et `resume` sont bornés : un navigateur qui refuse encore laisse
+   * le bandeau en place plutôt que de bloquer la promesse.
+   */
+  const enableAudio = useCallback(() => {
+    const capture = captureRef.current;
+    const generation = generationRef.current;
+    void Promise.all([
+      player.prepare(PLAYBACK_PREPARE_TIMEOUT_MS),
+      capture?.resume() ?? Promise.resolve(true),
+    ]).then(([playbackReady, captureReady]) => {
+      // Une conversation terminée entre-temps ne doit pas rallumer l'invite.
+      if (generation === generationRef.current) {
+        setNeedsGesture(!playbackReady || !captureReady);
+      }
+    });
+  }, [player]);
+
+  // Le premier geste n'importe où sur la page suffit : l'utilisateur n'a pas à
+  // viser le bouton. Les écouteurs restent actifs tant que l'invite est là, pour
+  // qu'un essai encore refusé ne consomme pas le seul geste. Le bouton reste le
+  // chemin explicite et accessible.
+  useEffect(() => {
+    if (!needsGesture) {
+      return;
+    }
+    const onGesture = () => {
+      enableAudio();
+    };
+    window.addEventListener("pointerdown", onGesture);
+    window.addEventListener("keydown", onGesture);
+    return () => {
+      window.removeEventListener("pointerdown", onGesture);
+      window.removeEventListener("keydown", onGesture);
+    };
+  }, [enableAudio, needsGesture]);
 
   // Barge-in local : deux mesures hautes consécutives coupent la file de
   // lecture. Le serveur, lui, reçoit l'audio et laisse Gemini interrompre.
@@ -449,6 +705,7 @@ export function VoiceProvider({
     releasePrepared();
     bargeSamplesRef.current = 0;
     bargeStoppedRef.current = false;
+    setNeedsGesture(false);
     const reset = idleVoice();
     stateRef.current = reset;
     setState(reset);
@@ -462,8 +719,30 @@ export function VoiceProvider({
   ]);
 
   const value = useMemo<VoiceConversation>(
-    () => ({ state, start, stop, resume, dismiss, settle, getLevel }),
-    [dismiss, getLevel, resume, settle, start, state, stop],
+    () => ({
+      state,
+      start,
+      startAutomatically,
+      stop,
+      resume,
+      dismiss,
+      settle,
+      getLevel,
+      needsGesture,
+      enableAudio,
+    }),
+    [
+      dismiss,
+      enableAudio,
+      getLevel,
+      resume,
+      settle,
+      needsGesture,
+      start,
+      startAutomatically,
+      state,
+      stop,
+    ],
   );
 
   return (
@@ -480,6 +759,27 @@ export function useVoiceConversation(): VoiceConversation {
     );
   }
   return value;
+}
+
+/** Coupe un flux pas encore confié à une capture, sans supposer ses pistes. */
+function stopTracks(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
+    track.stop();
+  }
+}
+
+/**
+ * iOS et iPadOS, où un contexte suspendu faute de geste ne se reprendra pas
+ * depuis le lancement automatique. iPadOS se présente comme un Mac tactile.
+ */
+function isIOSLike(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  if (/iPad|iPhone|iPod/.test(navigator.userAgent)) {
+    return true;
+  }
+  return navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
 }
 
 /**
