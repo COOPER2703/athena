@@ -466,3 +466,29 @@ changer de version, relancer `install.sh --version <tag>` (la bascule de
 **Retour arrière manuel.** `sudo ln -sfn /opt/athena/releases/<ancienne>
 /opt/athena/current.tmp && sudo mv -Tf /opt/athena/current.tmp
 /opt/athena/current`, puis `sudo systemctl restart athena`.
+
+## 7. Harnais et matrice
+
+Le harnais `e2e/install/` installe l'archive réelle dans un conteneur systemd
+jetable, **Debian 13 ou Arch**, et vérifie le service, les ports loopback, les
+fichiers et le client. Les deux distributions passent les mêmes assertions ;
+un échec nomme sa distribution. La référence complète (scénarios, options,
+déclencheurs CI) est `e2e/install/README.md`.
+
+```sh
+# Une distribution
+python3 e2e/install/run.py --distro arch --archive dist/athena-linux-x86_64.tar.gz
+
+# La matrice locale
+python3 e2e/install/run.py --distro both --archive dist/athena-linux-x86_64.tar.gz
+```
+
+Le workflow `Installation E2E` tourne à la demande, chaque nuit
+(`cron '0 3 * * *'`) et sur les PR qui touchent `install.sh`, `packaging/**`,
+`e2e/install/**`, `pyproject.toml`, `uv.lock`, `Dockerfile` ou le workflow
+lui-même — jamais sur chaque PR. Il construit une archive, puis lance un job
+par distribution (`debian`, `arch`, `fail-fast: false`) et téléverse le journal
+de la distribution en échec.
+
+Limite inchangée : aucun conteneur n'a de PipeWire ni de micro réel. La
+**checklist manuelle PipeWire** de la section 4 reste la preuve de ce chemin.
