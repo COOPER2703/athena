@@ -57,7 +57,8 @@ COPY pyproject.toml uv.lock ./
 COPY protocol/proto ./protocol/proto
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv /opt/venv \
- && uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.txt \
+ && uv export --frozen --no-hashes --no-emit-project --extra dev \
+      -o /tmp/requirements.txt \
  && uv pip install --python /opt/venv/bin/python \
       "$(grep -E '^grpcio-tools==' /tmp/requirements.txt)" \
  && /opt/venv/bin/python protocol/proto/generate.py --out /out/protocol/generated
