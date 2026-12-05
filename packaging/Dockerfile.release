@@ -178,6 +178,7 @@ RUN uv python install "${PYTHON_VERSION}" \
 RUN set -eux; \
     root="$(find /opt/python-dist -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -n1)"; \
     test -n "$root"; \
+    mkdir -p /out; \
     if [ -x "$root/bin/python3.12" ]; then \
         mv "$root" /out/python; \
     elif [ -x "$root/install/bin/python3.12" ]; then \
