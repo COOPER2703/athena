@@ -259,53 +259,58 @@ def assert_service_after_boot(distro: Distro) -> None:
     docker("restart", distro.container)
     wait_systemd(distro)
 
-    active = docker(
-        "exec",
-        distro.container,
-        "systemctl",
-        "is-active",
-        "athena",
-        check=False,
-        capture=True,
-    )
-    if (active.stdout or "").strip() != "active":
-        logs = docker(
+    # Le service peut être `active` avant d'avoir lié ses ports : on attend
+    # qu'il réponde réellement, comme le fait le harnais en cours d'installation.
+    deadline = time.monotonic() + 120
+    active = ""
+    last_health = ""
+    while time.monotonic() < deadline:
+        active_result = docker(
             "exec",
             distro.container,
-            "journalctl",
-            "-u",
+            "systemctl",
+            "is-active",
             "athena",
-            "-n",
-            "80",
-            "--no-pager",
             check=False,
             capture=True,
         )
-        fail(
-            "après redémarrage, athena n'est pas active "
-            f"({(active.stdout or '').strip() or 'inconnu'}).\n{logs.stdout}{logs.stderr}",
-            distro=distro,
-        )
+        active = (active_result.stdout or "").strip()
+        if active == "active":
+            health = docker(
+                "exec",
+                distro.container,
+                "curl",
+                "-fsS",
+                "--max-time",
+                "5",
+                "http://127.0.0.1:8767/healthz",
+                check=False,
+                capture=True,
+            )
+            if health.returncode == 0 and '"status"' in (health.stdout or ""):
+                log("service remonté seul après redémarrage", distro)
+                return
+            last_health = (health.stdout or "") + (health.stderr or "")
+        time.sleep(1)
 
-    health = docker(
+    logs = docker(
         "exec",
         distro.container,
-        "curl",
-        "-fsS",
-        "--max-time",
-        "10",
-        "http://127.0.0.1:8767/healthz",
+        "journalctl",
+        "-u",
+        "athena",
+        "-n",
+        "80",
+        "--no-pager",
         check=False,
         capture=True,
     )
-    if health.returncode != 0 or '"status"' not in (health.stdout or ""):
-        fail(
-            "après redémarrage, /healthz ne répond pas correctement.\n"
-            f"{health.stdout}{health.stderr}",
-            distro=distro,
-        )
-
-    log("service remonté seul après redémarrage", distro)
+    fail(
+        f"après redémarrage, athena ne remonte pas (état : {active or 'inconnu'}).\n"
+        f"--- /healthz ---\n{last_health.strip() or 'aucune réponse'}\n"
+        f"--- journal athena ---\n{logs.stdout}{logs.stderr}",
+        distro=distro,
+    )
 
 
 def run_lifecycle_scenario(distro: Distro) -> None:
