@@ -194,10 +194,22 @@ def start_container(distro: Distro, name: str | None = None, extra: tuple[str, .
     )
 
 
-def wait_systemd(distro: Distro, name: str | None = None, timeout: int = 120) -> None:
+def wait_systemd(
+    distro: Distro,
+    name: str | None = None,
+    timeout: int = 120,
+    *,
+    allow_starting: bool = False,
+) -> None:
     container = name or distro.container
     log("attente de systemd", distro)
     deadline = time.monotonic() + timeout
+    wanted = {"running", "degraded"}
+    if allow_starting:
+        # Après un reboot, `starting` prouve déjà que PID 1 et D-Bus répondent :
+        # le test de service qui suit attend le vrai démarrage d'Athena.
+        wanted.add("starting")
+    state = ""
     while time.monotonic() < deadline:
         probe = subprocess.run(
             ["docker", "exec", container, "systemctl", "is-system-running"],
@@ -206,9 +218,18 @@ def wait_systemd(distro: Distro, name: str | None = None, timeout: int = 120) ->
             check=False,
         )
         state = (probe.stdout or "").strip()
-        if state in {"running", "degraded"}:
+        if state in wanted:
             return
         time.sleep(1)
+
+    def inside(*command: str) -> str:
+        result = subprocess.run(
+            ["docker", "exec", container, *command],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return (result.stdout or "") + (result.stderr or "")
 
     logs = subprocess.run(
         ["docker", "logs", "--tail", "50", container],
@@ -216,7 +237,7 @@ def wait_systemd(distro: Distro, name: str | None = None, timeout: int = 120) ->
         text=True,
         check=False,
     )
-    state = subprocess.run(
+    docker_state = subprocess.run(
         [
             "docker",
             "inspect",
@@ -229,8 +250,13 @@ def wait_systemd(distro: Distro, name: str | None = None, timeout: int = 120) ->
         check=False,
     )
     fail(
-        f"systemd n'a pas démarré dans {container} en {timeout} s.\n"
-        f"état : {(state.stdout or '').strip() or 'inconnu'}\n"
+        f"systemd n'a pas démarré dans {container} en {timeout} s "
+        f"(dernier état : {state or 'inconnu'}).\n"
+        f"état Docker : {(docker_state.stdout or '').strip() or 'inconnu'}\n"
+        f"--- jobs systemd ---\n{inside('systemctl', 'list-jobs', '--no-pager')}"
+        f"--- unités en échec ---\n{inside('systemctl', '--failed', '--no-pager')}"
+        f"--- journal du boot ---\n"
+        f"{inside('journalctl', '-b', '-n', '80', '--no-pager')}"
         f"--- docker logs ---\n{logs.stdout}{logs.stderr}",
         distro=distro,
     )
@@ -257,7 +283,9 @@ def run_main_scenario(distro: Distro) -> None:
 def assert_service_after_boot(distro: Distro) -> None:
     log("redémarrage du conteneur (le service doit remonter seul)", distro)
     docker("restart", distro.container)
-    wait_systemd(distro)
+    # Arch peut rester `starting` plus longtemps que Debian après le reboot :
+    # l'important est que PID 1 réponde, puis qu'Athena soit sain.
+    wait_systemd(distro, allow_starting=True)
 
     # Le service peut être `active` avant d'avoir lié ses ports : on attend
     # qu'il réponde réellement, comme le fait le harnais en cours d'installation.
