@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 #
-# Installateur d'Athena — Déploiement local, serveur seul (#219).
+# Installateur d'Athena — Déploiement local, Serveur et client desktop (#219/#220).
 #
 # Ce script installe et active le Serveur sur Arch, Debian 13 et Ubuntu 24.04 :
-# il vérifie le système avant toute écriture, crée le Compte système `athena`,
-# installe la version derrière `/opt/athena/current`, écrit la configuration
-# d'orchestration, installe l'unité systemd sandboxée et la démarre.
+# il vérifie le système avant toute écriture, propose le choix « Serveur seul »
+# ou « Serveur + client desktop de cette machine », crée le Compte système
+# `athena`, installe la version derrière `/opt/athena/current`, écrit la
+# configuration d'orchestration, installe l'unité systemd sandboxée et la
+# démarre. Le client retenu est installé sous l'Utilisateur, dans une unité
+# `systemd --user` sandboxée, avec un fichier de couplage privé.
 #
-# Le client desktop (#220), les modes Console (#221) et headless (#222) et le
-# cycle de vie (#223) ne sont pas encore implémentés : les points d'extension
-# existent plus bas et répondent par un message « à venir ». La collecte de
-# l'archive, la somme SHA-256, l'extraction et la lecture de `VERSION` viennent
-# du squelette #218 et restent utilisables.
+# Les modes Console (#221) et headless (#222) et le cycle de vie (#223) ne sont
+# pas encore implémentés : les points d'extension existent plus bas et répondent
+# par un message « à venir ». La collecte de l'archive, la somme SHA-256,
+# l'extraction et la lecture de `VERSION` viennent du squelette #218 et restent
+# utilisables.
 #
 # Codes de sortie (décision figée du déploiement local) :
 #   0    succès (service sain, Installation complète ou explicitement passée)
@@ -52,6 +55,9 @@ readonly SYSTEM_USER="athena"
 readonly SYSTEM_GROUP="athena"
 readonly SERVICE_NAME="athena.service"
 readonly CONSOLE_URL="http://127.0.0.1:8767"
+readonly CLIENT_SERVICE_NAME="athena-client.service"
+readonly CLIENT_PAGE_URL="http://127.0.0.1:8768"
+readonly CLIENT_SERVER_URL="ws://127.0.0.1:8765"
 readonly MIN_FREE_KIB=$((2 * 1024 * 1024)) # 2 Gio
 
 readonly MANAGED_PORTS=(8765 8766 8767 8768)
@@ -62,6 +68,11 @@ OPT_UNINSTALL=0
 OPT_PURGE=0
 OPT_VERSION=""
 OPT_ARCHIVE=""
+
+# Menu initial (#220) : 0 = Serveur seul, 1 = Serveur + client desktop.
+WANT_CLIENT=0
+CLIENT_INSTALLED=0
+CLIENT_STARTED=0
 
 WORK_DIR=""
 ARCHIVE_PATH=""
@@ -122,6 +133,66 @@ Codes de sortie :
   3    Installation incomplète mais service sain
   130  interruption Ctrl-C
 EOF
+}
+
+# --- Menu initial (#220) --------------------------------------------------
+
+menu_contents() {
+    cat <<'EOF'
+Fonctionnalités à installer sur cette machine :
+
+  1) Serveur seul
+  2) Serveur + client desktop de cette machine
+
+Le client desktop ajoute le micro, la Veille et la page locale de couplage
+(http://127.0.0.1:8768) dans votre session graphique. Choisissez 1 sur un
+poste sans micro ou sans session de bureau.
+EOF
+}
+
+# menu_choice_to_client <réponse> — imprime 0 (Serveur seul) ou 1 (avec client).
+# Une réponse vide vaut 1 (Serveur seul, le défaut). Rend 1 sans rien écrire si
+# le choix est invalide : le menu peut alors redemander.
+menu_choice_to_client() {
+    local choice="${1:-}"
+    choice="${choice//[[:space:]]/}"
+    case "$choice" in
+        ""|1) printf '0\n' ;;
+        2) printf '1\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Lit le choix sur /dev/tty, le valide et fixe WANT_CLIENT. Le menu s'affiche
+# après les pré-vérifications et avant toute écriture. Sans terminal de
+# contrôle (tube, CI), le défaut « Serveur seul » s'applique avec un
+# avertissement explicite : aucune installation de client ne se devine.
+choose_installation() {
+    if ! ( exec </dev/tty ) 2>/dev/null; then
+        warn "aucun terminal interactif : choix par défaut « Serveur seul ». Relancez depuis un terminal pour ajouter le client desktop."
+        WANT_CLIENT=0
+        return 0
+    fi
+
+    local response selected
+    while true; do
+        menu_contents > /dev/tty
+        printf '\nChoix [1] : ' > /dev/tty
+        if ! IFS= read -r response < /dev/tty; then
+            die 1 "lecture du menu interrompue : aucun choix n'a été enregistré."
+        fi
+        if selected="$(menu_choice_to_client "$response")"; then
+            WANT_CLIENT="$selected"
+            break
+        fi
+        printf 'Choix invalide « %s » : tapez 1 ou 2.\n' "$response" > /dev/tty
+    done
+
+    if [[ "$WANT_CLIENT" -eq 1 ]]; then
+        log "choix : Serveur + client desktop de cette machine"
+    else
+        log "choix : Serveur seul"
+    fi
 }
 
 cleanup() {
@@ -471,6 +542,14 @@ exec /opt/athena/current/venv/bin/python -m server "$@"
 EOF
 }
 
+client_launcher_contents() {
+    cat <<'EOF'
+#!/bin/sh
+# Lanceur du client desktop Athena, pointé par l'unité systemd --user.
+exec /opt/athena/current/venv/bin/python -m client "$@"
+EOF
+}
+
 # Copie la version dans un répertoire de staging, déplace le cache de modèles
 # vers le partage, puis bascule le répertoire final. Le venv est créé APRÈS le
 # déplacement, pour que ses shebangs pointent le chemin définitif.
@@ -503,6 +582,10 @@ install_release() {
     launcher_contents > "$WORK_DIR/athena-server"
     privileged "installation du lanceur bin/athena-server" \
         install -D -m 0755 "$WORK_DIR/athena-server" "$staging/bin/athena-server"
+
+    client_launcher_contents > "$WORK_DIR/athena-client"
+    privileged "installation du lanceur bin/athena-client" \
+        install -D -m 0755 "$WORK_DIR/athena-client" "$staging/bin/athena-client"
 
     privileged "publication du répertoire de version $RELEASE_VERSION" \
         rm -rf -- "$target"
@@ -628,6 +711,40 @@ SystemCallFilter=@system-service
 [Install]
 WantedBy=multi-user.target
 ATHENA_UNIT
+}
+
+# Template de l'unité utilisateur. Dupliqué à l'identique dans
+# packaging/systemd/athena-client.service (testé) : l'archive ne contient que
+# install.sh, pas le dossier packaging/.
+client_unit_contents() {
+    cat <<'ATHENA_CLIENT_UNIT'
+[Unit]
+Description=Athena — client desktop (micro, Veille, page de couplage)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%t
+ExecStart=/opt/athena/current/bin/athena-client
+Environment=ATHENA_CLIENT_CONFIG=%h/.config/athena/client.json
+Restart=always
+RestartSec=2
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+BindPaths=%h/.config/athena
+ReadWritePaths=%h/.config/athena
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+SystemCallFilter=@system-service
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=graphical-session.target
+ATHENA_CLIENT_UNIT
 }
 
 write_env_file() {
@@ -759,6 +876,31 @@ Commandes utiles :
 
 EOF
 
+    if [[ "$CLIENT_INSTALLED" -eq 1 ]]; then
+        cat <<EOF
+Client desktop : ${CLIENT_SERVICE_NAME} (systemd --user)
+Couplage       : ${HOME}/.config/athena/client.json (URL seule, aucun Jeton)
+Page locale    : ${CLIENT_PAGE_URL}/
+EOF
+        if [[ "$CLIENT_STARTED" -eq 1 ]]; then
+            cat <<EOF
+État client    : démarré dans la session graphique courante
+EOF
+        else
+            cat <<EOF
+État client    : installé et activé ; démarrera à la prochaine ouverture de session
+EOF
+        fi
+        cat <<EOF
+
+Créer un Jeton : Console → Réglages → Jetons d'accès, puis collez-le dans la page.
+Commandes utiles :
+  systemctl --user status athena-client
+  journalctl --user -u athena-client -f
+
+EOF
+    fi
+
     if [[ "$pending" -eq 1 ]]; then
         cat <<EOF
 L'Installation applicative n'est pas encore faite : ouvrez la Console
@@ -787,11 +929,165 @@ install_server() {
     enable_and_start_service
 }
 
-# --- Points d'extension des tickets suivants (#220 à #223) ----------------
+# --- Client desktop (#220) ------------------------------------------------
+
+client_config_dir() {
+    printf '%s\n' "$HOME/.config/athena"
+}
+
+client_unit_dir() {
+    printf '%s\n' "$HOME/.config/systemd/user"
+}
+
+# Fichier de couplage du mode Console : l'URL seule. Le Jeton se colle depuis
+# les Réglages (mode Console) ; `--headless` (#222) l'écrira lui-même.
+client_coupling_contents() {
+    cat <<EOF
+{
+  "server_url": "${CLIENT_SERVER_URL}"
+}
+EOF
+}
+
+# Crée le fichier de couplage privé (dossier 0700, fichier 0600). Un fichier
+# déjà présent est conservé : un re-run ne doit pas effacer un Jeton collé.
+write_client_coupling() {
+    local dir file temporary
+    dir="$(client_config_dir)"
+    file="$dir/client.json"
+
+    if [[ -e "$file" ]]; then
+        log "fichier de couplage déjà présent, conservé : $file"
+        return 0
+    fi
+
+    mkdir -p -- "$dir"
+    chmod 0700 "$dir"
+    temporary="$(mktemp "$dir/.client.XXXXXX")"
+    client_coupling_contents > "$temporary"
+    chmod 0600 "$temporary"
+    mv -- "$temporary" "$file"
+    log "fichier de couplage créé (URL seule, aucun Jeton) : $file"
+}
+
+install_client_launcher() {
+    local launcher="${CURRENT_LINK}/bin/athena-client"
+    if [[ -x "$launcher" ]]; then
+        log "lanceur bin/athena-client déjà présent"
+        return 0
+    fi
+    client_launcher_contents > "$WORK_DIR/athena-client"
+    privileged "installation du lanceur bin/athena-client" \
+        install -D -m 0755 "$WORK_DIR/athena-client" "$launcher"
+}
+
+write_client_unit() {
+    local dir temporary
+    dir="$(client_unit_dir)"
+    mkdir -p -- "$dir"
+    temporary="$dir/.athena-client.service.$$"
+    client_unit_contents > "$temporary"
+    chmod 0644 "$temporary"
+    mv -- "$temporary" "$dir/$CLIENT_SERVICE_NAME"
+    log "unité client installée : $dir/$CLIENT_SERVICE_NAME"
+}
+
+# Active l'unité au prochain graphical-session.target. Quand le gestionnaire
+# systemd --user n'est pas joignable, le lien symbolique équivalent est créé
+# directement, pour que l'unité reste enabled sans session ouverte.
+enable_client_unit() {
+    local wants
+    if systemctl --user daemon-reload >/dev/null 2>&1 \
+        && systemctl --user enable "$CLIENT_SERVICE_NAME" >/dev/null 2>&1; then
+        log "unité client activée sur graphical-session.target"
+        return 0
+    fi
+    warn "systemctl --user indisponible : activation du client par lien symbolique."
+    wants="$(client_unit_dir)/graphical-session.target.wants"
+    mkdir -p -- "$wants"
+    ln -sfn "../$CLIENT_SERVICE_NAME" "$wants/$CLIENT_SERVICE_NAME"
+}
+
+has_graphical_session() {
+    [[ -n "${XDG_RUNTIME_DIR:-}" ]] || return 1
+    [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]] || return 1
+    local state
+    state="$(systemctl --user is-system-running 2>/dev/null || true)"
+    case "$state" in
+        running|degraded) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Un micro réel demande un nœud /dev/snd ET un serveur audio qui répond. Dans
+# un conteneur, l'un ou l'autre manque : l'avertissement est alors attendu,
+# sans refuser l'installation.
+microphone_available() {
+    [[ -d /dev/snd ]] || return 1
+    if command -v pactl >/dev/null 2>&1 && pactl info >/dev/null 2>&1; then
+        return 0
+    fi
+    if command -v wpctl >/dev/null 2>&1 && wpctl status >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+check_microphone() {
+    if microphone_available; then
+        log "micro détecté : Veille et push-to-talk disponibles"
+        return 0
+    fi
+    warn "aucun micro utilisable détecté : la Veille sera indisponible ; le push-to-talk et la page de couplage restent utilisables."
+    return 0
+}
+
+# Attend la page locale de couplage et signale l'absence de Jeton en mode
+# Console. Un échec n'est pas fatal : l'unité reste installée et redémarre.
+wait_for_client_page() {
+    local deadline body
+    deadline=$((SECONDS + 30))
+    while (( SECONDS < deadline )); do
+        body="$(http_get "${CLIENT_PAGE_URL}/api/state" 2>/dev/null || true)"
+        if [[ -n "$body" ]]; then
+            log "page de couplage saine : ${CLIENT_PAGE_URL}/"
+            if printf '%s' "$body" | grep -Eq '"token_configured"[[:space:]]*:[[:space:]]*false'; then
+                log "aucun Jeton configuré : il se colle depuis la Console (Réglages → Jetons d'accès)"
+            fi
+            return 0
+        fi
+        sleep 1
+    done
+    warn "la page de couplage n'a pas répondu sur ${CLIENT_PAGE_URL}/ en 30 s."
+    return 1
+}
 
 install_client() {
-    die 2 "l'installation du client desktop n'est pas encore disponible (ticket #220). Rien n'a été modifié pour le client."
+    log "installation du client desktop de cette machine"
+    install_client_launcher
+    check_microphone
+    write_client_coupling
+    write_client_unit
+    enable_client_unit
+
+    CLIENT_INSTALLED=1
+    CLIENT_STARTED=0
+
+    if ! has_graphical_session; then
+        log "aucune session graphique détectée : l'unité client est installée et activée ; elle démarrera à la prochaine ouverture de session."
+        return 0
+    fi
+
+    log "session graphique détectée : démarrage de $CLIENT_SERVICE_NAME"
+    if systemctl --user start "$CLIENT_SERVICE_NAME"; then
+        CLIENT_STARTED=1
+        wait_for_client_page || true
+    else
+        warn "démarrage de $CLIENT_SERVICE_NAME impossible ; il démarrera à la prochaine ouverture de session."
+    fi
 }
+
+# --- Points d'extension des tickets suivants (#221 à #223) ----------------
 
 run_console_mode() {
     die 2 "le mode Console guidé n'est pas encore disponible (ticket #221)."
@@ -969,9 +1265,17 @@ main() {
 
     preflight
 
+    # Le menu précède toute écriture privilégiée : il ne reste que des
+    # pré-vérifications avant ce point.
+    choose_installation
+
     if [[ $OPT_HEADLESS -eq 1 ]]; then
         log "mode --headless : le parcours guidé au terminal arrive avec #222 ; le Serveur est installé normalement."
     fi
+
+    # Un répertoire de travail sert aussi au lanceur réparé d'un re-run.
+    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/athena-install.XXXXXX")" \
+        || die 1 "impossible de créer un répertoire de travail temporaire."
 
     # No-op immédiat quand une version explicite est déjà active : inutile de
     # télécharger et d'extraire 500 Mo pour le constater.
@@ -984,12 +1288,12 @@ main() {
         log "version $RELEASE_VERSION déjà installée et active : rien à réinstaller"
         wait_for_health
         verify_spa
+        if [[ "$WANT_CLIENT" -eq 1 ]]; then
+            install_client
+        fi
         print_summary
         exit 0
     fi
-
-    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/athena-install.XXXXXX")" \
-        || die 1 "impossible de créer un répertoire de travail temporaire."
 
     resolve_archive
     verify_sha256
@@ -1009,6 +1313,9 @@ main() {
         log "version $RELEASE_VERSION déjà installée et active : rien à réinstaller"
         wait_for_health
         verify_spa
+        if [[ "$WANT_CLIENT" -eq 1 ]]; then
+            install_client
+        fi
         print_summary
         exit 0
     fi
@@ -1019,6 +1326,9 @@ main() {
     install_server
     wait_for_health
     verify_spa
+    if [[ "$WANT_CLIENT" -eq 1 ]]; then
+        install_client
+    fi
     print_summary
 }
 

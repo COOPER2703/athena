@@ -270,9 +270,151 @@ journaux (`/var/log/athena`) ne sont pas nécessaires à une restauration.
 
 ## 4. Client desktop
 
-> À remplir par #220 : unité `athena-client.service`, fichier de couplage
-> `~/.config/athena/client.json`, sandbox `ProtectHome=yes` + `BindPaths`, checklist
-> PipeWire.
+Le menu initial de `install.sh` propose **avant toute écriture** :
+
+```
+  1) Serveur seul
+  2) Serveur + client desktop de cette machine
+```
+
+La réponse est lue sur `/dev/tty`, validée, et vide vaut `1`. Sans terminal de
+contrôle (tube, CI), le défaut « Serveur seul » s'applique avec un avertissement
+explicite : le client ne s'installe jamais sans un choix. Le choix conditionne
+réellement ce qui est installé ; relancer l'installateur avec `2` ajoute ou
+répare le client sans réinstaller le Serveur.
+
+### Unité `systemd --user` `athena-client.service`
+
+Le template est `packaging/systemd/athena-client.service`, écrit par
+l'installateur dans `~/.config/systemd/user/athena-client.service` (le heredoc
+du script et le template publié sont comparés par les tests). L'unité :
+
+- est liée à la session graphique : `PartOf=`, `After=` et
+  `WantedBy=graphical-session.target` ; elle démarre à l'ouverture de session
+  et s'arrête à la déconnexion ;
+- redémarre toujours (`Restart=always`, `RestartSec=2`) ;
+- exécute `/opt/athena/current/bin/athena-client`, un lanceur qui fait
+  `exec /opt/athena/current/venv/bin/python -m client` — le même venv que le
+  Serveur, une seule copie des dépendances ;
+- fixe `ATHENA_CLIENT_CONFIG=%h/.config/athena/client.json` et **pas** l'URL ni
+  le Jeton par environnement : le fichier de couplage reste la source, sinon la
+  page ne pourrait plus les corriger ;
+- applique la sandbox : `ProtectSystem=strict`, `ProtectHome=yes`,
+  `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictNamespaces=yes`,
+  `LockPersonality=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET`,
+  `SystemCallFilter=@system-service`, `UMask=0077`.
+
+`ProtectHome=yes` masque tout le home ; deux directives percent un seul trou
+en lecture-écriture pour le couplage :
+
+```
+BindPaths=%h/.config/athena
+ReadWritePaths=%h/.config/athena
+```
+
+Le client n'a **pas** `PrivateDevices=yes` : il a besoin du micro et de
+PipeWire. Il tourne sous l'Utilisateur, jamais sous le Compte système `athena`
+(ADR-0029).
+
+### Démarrage selon la session
+
+L'installateur détecte une session graphique avec `XDG_RUNTIME_DIR`,
+`WAYLAND_DISPLAY` ou `DISPLAY`, et un gestionnaire `systemctl --user` qui
+répond (`is-system-running` vaut `running` ou `degraded`).
+
+- **Session présente** : l'unité est activée puis démarrée ; l'installateur
+  attend `http://127.0.0.1:8768/api/state` et signale l'absence de Jeton.
+- **Aucune session** (SSH, terminal seul, CI) : l'unité est installée et
+  **activée mais pas démarrée**, avec le message « elle démarrera à la prochaine
+  ouverture de session ». Si `systemctl --user` n'est pas joignable,
+  l'activation se fait par le lien symbolique équivalent dans
+  `graphical-session.target.wants` : l'unité reste `enabled`.
+
+Commandes utiles :
+
+```sh
+systemctl --user status athena-client
+journalctl --user -u athena-client -f
+systemctl --user restart athena-client
+```
+
+### Fichier de couplage
+
+`~/.config/athena/client.json`, dossier `0700`, fichier `0600`. En mode Console,
+il ne contient que l'URL :
+
+```json
+{
+  "server_url": "ws://127.0.0.1:8765"
+}
+```
+
+Aucun Jeton : il se crée dans **Console → Réglages → Jetons d'accès**, puis se
+colle dans la page locale `http://127.0.0.1:8768/`. Le mode `--headless` (#222)
+écrira l'URL **et** le Jeton. Un fichier déjà présent est conservé par un re-run :
+l'installateur n'efface pas un Jeton déjà collé.
+
+La page locale répond **même sans Jeton** et même si le Serveur est
+injoignable : elle affiche l'état du micro, de la Veille et de la connexion, et
+permet de corriger une URL ou un Jeton sans redémarrer le processus.
+
+### Sans micro
+
+L'installateur ne refuse jamais l'installation faute de micro. Il vérifie
+`/dev/snd` et un serveur audio (`pactl info` ou `wpctl status`) ; si l'un
+manque, il avertit :
+
+> aucun micro utilisable détecté : la Veille sera indisponible ; le push-to-talk
+> et la page de couplage restent utilisables.
+
+Le client démarre quand même : la page reste vivante et le push-to-talk (Entrée
+sur stdin) n'est proposé que lorsque le client tourne dans un terminal ; sous
+l'unité, la Veille et la page sont les chemins normaux.
+
+### Checklist manuelle PipeWire
+
+Aucun conteneur n'a de session PipeWire : l'automatisation ne couvre ni le
+micro réel, ni la Veille, ni le couplage audio. À faire une fois sur le poste
+(Omarchy/Arch, ou un bureau Debian/Ubuntu avec PipeWire) :
+
+- [ ] **Micro visible** — `wpctl status` (ou `pactl info` puis `pactl
+      list short sources`) liste une source d'entrée. Brancher/débrancher un
+      casque met l'état à jour.
+- [ ] **Page et absence de Jeton** — `curl -fsS
+      http://127.0.0.1:8768/api/state` répond et `token_configured` vaut
+      `false` tant qu'aucun Jeton n'est collé ; après collage, il vaut `true`
+      et le Jeton n'apparaît jamais dans la réponse.
+- [ ] **Connexion** — après avoir collé un Jeton client valide, la page passe
+      à `connected` ; un Jeton refusé laisse la page vivante avec un message
+      lisible et se corrige sans redémarrer le processus.
+- [ ] **Veille** — dire « Athena » déclenche une Session ; l'état `wake_word`
+      de la page est `ready`. Sans micro, il est `unavailable` et la page
+      l'explique.
+- [ ] **Push-to-talk (terminal)** — lancer le client à la main
+      (`/opt/athena/current/bin/athena-client`) dans un terminal, puis Entrée :
+      une Session démarre (ou un barge-in si une Session est active).
+- [ ] **Sandbox** — `systemd-analyze security --user athena-client` montre les
+      restrictions ; `cat /proc/$(pgrep -u "$USER" -f 'python -m
+      client')/status` tourne sous l'Utilisateur, et `ProtectHome=yes` masque
+      le home sauf `~/.config/athena`.
+- [ ] **Persistance** — se déconnecter/reconnecter : l'unité redémarre avec
+      `graphical-session.target` ; `loginctl show-user "$USER" -p Linger`
+      n'est pas nécessaire au client (il suit la session graphique).
+
+### Limites assumées
+
+- Le client agit avec les droits de l'Utilisateur : la sandbox limite les
+  chemins et les appels système, pas l'intention. Un futur Tool client passera
+  par une **Capacité client** nommée, jamais par un shell libre (ADR-0030).
+- L'automatisation d'installation ne couvre pas PipeWire : la checklist
+  ci-dessus est la preuve manuelle.
+- La sandbox du client s'appuie sur les espaces de noms utilisateur non
+  privilégiés de `systemd --user`. Une distribution ou une politique AppArmor
+  qui les interdit doit les autoriser pour le gestionnaire utilisateur, sinon
+  l'unité échoue au démarrage (`Failed to set up mount namespacing`) et
+  redémarre ; `journalctl --user -u athena-client` le dit.
+- Un client sur une autre machine que le Serveur reste hors périmètre : l'URL
+  par défaut est `ws://127.0.0.1:8765`.
 
 ## 5. Cycle de vie
 

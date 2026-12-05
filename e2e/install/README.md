@@ -75,12 +75,30 @@ Installation réelle, pilotée par `expect` en tant qu'utilisateur `tester`
   actif, Compte conservé) ;
 - après `docker restart`, le service remonte seul et `/healthz` répond encore.
 
+Client desktop (#220), dans le même conteneur :
+
+- un passage avec le **menu `2`** ajoute le client sans réinstaller le Serveur
+  (même version) ;
+- `~/.config/athena/client.json` est en `0600` dans un dossier `0700`, contient
+  `server_url` et **aucun** `access_token` en mode Console ;
+- `~/.config/systemd/user/athena-client.service` existe et `systemctl --user
+  is-enabled athena-client` vaut `enabled` ;
+- avec une session graphique simulée (`XDG_RUNTIME_DIR`, `DISPLAY` et
+  `user@1000.service` démarré), l'unité est `active` et `GET
+  http://127.0.0.1:8768/api/state` répond avec `token_configured: false` ;
+- sans `DISPLAY`/`WAYLAND_DISPLAY`, l'unité reste `enabled` mais **pas**
+  démarrée, et le message « prochaine ouverture de session » est présent ;
+- sans micro dans le conteneur, l'avertissement « Veille indisponible » est
+  présent et la page reste vivante.
+
 ## Limites assumées
 
-- Aucune session PipeWire ni micro réel : le client desktop (#220) et sa
-  checklist manuelle ne sont pas couverts ici.
+- Aucune session PipeWire ni micro réel : la Veille, le couplage audio et le
+  push-to-talk ne sont pas automatisés. La **checklist manuelle PipeWire** de
+  `docs/deploiement-local.md` (section 4) les couvre.
 - La clé Gemini factice ouvre les Surfaces sans appel réseau ; le validateur
   réel et le parcours d'Installation guidée appartiennent à #221/#222.
 - Aucun scénario Arch : la matrice complète arrive avec #224.
 - Le harnais ne construit pas l'archive : il l'exige, pour que « une commande »
-  soit testée sur l'artefact réellement publié.
+  soit testée sur l'artefact réellement publié. L'archive doit avoir été
+  construite depuis le même commit (elle embarque `install.sh`).

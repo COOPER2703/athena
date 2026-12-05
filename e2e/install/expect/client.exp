@@ -1,0 +1,53 @@
+#!/usr/bin/expect -f
+#
+# Pilote le vrai install.sh par un pty et choisit « 2) Serveur + client
+# desktop de cette machine » au menu initial (#220).
+#
+# Le même script sert aux deux scénarios : la session graphique est simulée par
+# l'environnement passé à `runuser` (XDG_RUNTIME_DIR + DISPLAY + gestionnaire
+# systemd --user). Sans DISPLAY/WAYLAND, l'unité doit être installée mais pas
+# démarrée.
+#
+# Usage : client.exp <archive.tar.gz> [log]
+# Sortie : 0 si install.sh rend 0, sinon son code (ou 1 sur délai).
+
+set timeout 1800
+
+if {[llength $argv] < 1} {
+    puts stderr "usage : client.exp <archive.tar.gz> \[log\]"
+    exit 2
+}
+
+set archive [lindex $argv 0]
+if {[llength $argv] >= 2} {
+    set logfile [lindex $argv 1]
+} else {
+    set logfile ""
+}
+if {$logfile ne ""} {
+    log_file -a $logfile
+}
+
+spawn bash /work/install.sh --archive $archive
+
+expect {
+    -re {Choix \[1\] : } {
+        send "2\r"
+        exp_continue
+    }
+    eof {}
+    timeout {
+        puts stderr "ECHEC : install.sh n'a pas terminé dans le délai imparti."
+        exit 1
+    }
+}
+
+set result [wait]
+set code [lindex $result 3]
+
+if {$code != 0} {
+    puts stderr "ECHEC : install.sh a rendu le code $code."
+    exit $code
+}
+
+exit 0
