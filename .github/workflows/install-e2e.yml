@@ -1,0 +1,110 @@
+name: Installation E2E
+
+# Matrice du Déploiement local (#224) : une archive réelle est construite, puis
+# installée dans des conteneurs systemd jetables Debian 13 et Arch.
+#
+# Déclencheurs volontairement limités :
+#   * à la demande (`workflow_dispatch`) ;
+#   * chaque nuit, pour détecter une dérive des dépôts de paquets ;
+#   * sur une PR qui touche le packaging seulement — jamais sur chaque PR.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
+  pull_request:
+    paths:
+      - 'install.sh'
+      - 'packaging/**'
+      - 'e2e/install/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'Dockerfile'
+      - '.github/workflows/install-e2e.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  archive:
+    name: Archive de release
+    runs-on: ubuntu-latest
+    # Le build télécharge torch CPU, le wheelhouse et le modèle : compter une
+    # trentaine de minutes. La vérification de démarrage est faite par la
+    # matrice `install` sur l'archive produite.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Déterminer la version d'essai
+        id: version
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "version=0.0.0-e2e.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Préparer BuildKit
+        uses: docker/setup-buildx-action@v3
+
+      - name: Construire l'archive
+        run: |
+          bash packaging/build-release.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --out dist \
+            --no-verify
+
+      - name: Téléverser l'archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: athena-linux-x86_64
+          path: dist/athena-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  install:
+    name: Installation (${{ matrix.distro }})
+    needs: archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      # Un échec Arch ne doit pas empêcher le verdict Debian, et inversement.
+      fail-fast: false
+      matrix:
+        distro:
+          - debian
+          - arch
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Télécharger l'archive
+        uses: actions/download-artifact@v4
+        with:
+          name: athena-linux-x86_64
+          path: dist
+
+      - name: Préparer BuildKit
+        uses: docker/setup-buildx-action@v3
+
+      - name: Lancer le harnais (${{ matrix.distro }})
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 e2e/install/run.py \
+            --distro "${{ matrix.distro }}" \
+            --archive dist/athena-linux-x86_64.tar.gz \
+            2>&1 | tee "install-e2e-${{ matrix.distro }}.log"
+
+      - name: Téléverser le journal (${{ matrix.distro }})
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-e2e-logs-${{ matrix.distro }}
+          path: install-e2e-${{ matrix.distro }}.log
+          if-no-files-found: ignore
+          retention-days: 7
