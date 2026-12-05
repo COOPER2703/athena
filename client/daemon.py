@@ -244,6 +244,7 @@ class ClientDaemon:
                 transport=transport,
                 detector=detector,
                 on_ready=self._on_microphone_ready,
+                on_audio_unavailable=self._on_audio_unavailable,
             )
             self._app = app
             await app.run()
@@ -318,6 +319,13 @@ class ClientDaemon:
     def _on_microphone_ready(self) -> None:
         self._status.mic = "ready"
         self._status.mic_message = "Micro ouvert."
+
+    def _on_audio_unavailable(self, reason: str) -> None:
+        detail = reason.strip()
+        self._status.mic = "unavailable"
+        self._status.mic_message = self._scrub(
+            f"Micro indisponible : {detail}" if detail else "Micro indisponible."
+        )
 
     def _on_connecting(self) -> None:
         self._status.connection = "connecting"

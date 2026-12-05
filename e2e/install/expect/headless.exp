@@ -1,0 +1,103 @@
+#!/usr/bin/expect -f
+#
+# Pilote les vraies invites du mode --headless (#222) sur un pty. Aucun mode
+# non interactif caché : chaque prompt est celui de install.sh.
+#
+# Usage : headless.exp <archive.tar.gz> <menu 1|2> <invalid|skip> <code attendu> [log]
+#
+#   menu     1 = Serveur seul, 2 = Serveur + client desktop
+#   gemini   invalid = saisit une fausse clé (refus lisible, code 3)
+#            skip    = Entrée à l'invite Gemini (clé déjà effective par drop-in)
+#   code     0 ou 3, le code de sortie attendu de install.sh
+#
+# La journalisation du harnais est coupée entre l'en-tête de la clé maître et
+# la confirmation, qui n'est pas un secret. Le harnais vérifie surtout qu'aucune
+# copie ne se trouve dans le home.
+#
+# Sortie : 0 si install.sh rend le code attendu, 1 sur délai, 2 sur usage.
+
+set timeout 1800
+
+if {[llength $argv] < 4} {
+    puts stderr "usage : headless.exp <archive> <menu> <invalid|skip> <code> \[log\]"
+    exit 2
+}
+
+set archive [lindex $argv 0]
+set menu [lindex $argv 1]
+set gemini [lindex $argv 2]
+set expected [lindex $argv 3]
+if {[llength $argv] >= 5} {
+    set logfile [lindex $argv 4]
+} else {
+    set logfile ""
+}
+if {$logfile ne ""} {
+    log_file -a $logfile
+}
+
+set username "tester"
+set password "correct-horse-battery"
+
+spawn bash /work/install.sh --archive $archive --headless
+
+expect {
+    -re {Choix \[1\] : } {
+        send "$menu\r"
+        exp_continue
+    }
+    -re {Nom d'utilisateur : } {
+        send "$username\r"
+        exp_continue
+    }
+    -re {Mot de passe \(au moins [0-9]+ caractères\) : } {
+        send "$password\r"
+        exp_continue
+    }
+    -re {Mot de passe : } {
+        send "$password\r"
+        exp_continue
+    }
+    -re {Confirmez le mot de passe : } {
+        send "$password\r"
+        exp_continue
+    }
+    -re {Clé maître \(affichée UNE SEULE FOIS\)} {
+        # Ne jamais écrire la clé maître dans un journal, même de harnais :
+        # la journalisation reprend à la confirmation, qui n'est pas un secret.
+        if {$logfile ne ""} {
+            log_file
+        }
+        exp_continue
+    }
+    -re {Appuyez sur Entr[^\n]*: } {
+        if {$logfile ne ""} {
+            log_file -a $logfile
+        }
+        send "\r"
+        exp_continue
+    }
+    -re {Clé Gemini \(Entrée pour passer\) : } {
+        if {$gemini eq "invalid"} {
+            send "athena-e2e-invalid-key\r"
+        } else {
+            send "\r"
+        }
+        exp_continue
+    }
+    eof {}
+    timeout {
+        puts stderr "ÉCHEC : install.sh --headless n'a pas terminé dans le délai imparti."
+        exit 1
+    }
+}
+
+set result [wait]
+set code [lindex $result 3]
+
+if {$code != $expected} {
+    puts stderr "ÉCHEC : install.sh --headless a rendu le code $code (attendu $expected)."
+    exit 1
+}
+
+exit 0

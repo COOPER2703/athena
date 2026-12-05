@@ -1,0 +1,251 @@
+# syntax=docker/dockerfile:1
+#
+# Archive de release autonome d'Athena — Linux x86_64 (#218).
+#
+# Ce Dockerfile ne construit PAS l'Image Docker de déploiement (c'est
+# `Dockerfile`, à la racine). Il assemble l'artefact du Déploiement local :
+# une archive `athena-linux-x86_64.tar.gz` qui contient tout ce qu'il faut pour
+# installer Athena sur un poste sans compilateur, sans Node, sans git et sans
+# `uv`. Voir `packaging/README.md`, `docs/deploiement-local.md` et
+# `docs/adr/0028-deploiement-local-natif.md`.
+#
+# Produit : `athena-linux-x86_64.tar.gz`, dont la racine est `athena/` :
+#
+#   athena/
+#     install.sh
+#     VERSION
+#     python/            CPython 3.12 autonome (python-build-standalone)
+#     wheelhouse/        projet + dépendances + pyaudio, torch CPU seulement
+#     models/            cache Hugging Face préchauffé (all-MiniLM-L6-v2)
+#     web/dist/          build de la SPA
+#     plugins/           dossiers de plugins, non activés
+#     SHA256SUMS         sommes des fichiers internes
+#
+# Le build doit tourner avec BuildKit (Docker 23+ / buildx). Il télécharge
+# torch CPU, les dépendances du lock et le modèle ; il faut donc un accès
+# réseau et plusieurs centaines de Mo de cache. Il n'est pas exécuté à chaque
+# PR : voir `.github/workflows/release.yml`.
+#
+# Variables de build :
+#   VERSION            version exacte inscrite dans athena/VERSION (obligatoire)
+#   SOURCE_DATE_EPOCH  horodatage reproductible (défaut : 2024-01-01T00:00:00Z)
+#   PYTHON_VERSION     branche CPython autonome (3.12 par défaut)
+
+ARG NODE_VERSION=24
+ARG PYTHON_VERSION=3.12
+
+# --- 1. SPA ---------------------------------------------------------------
+# Node ne sert qu'ici : il n'entre ni dans l'archive ni sur l'hôte.
+FROM node:${NODE_VERSION}-bookworm-slim AS web
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY web/ ./
+RUN npm run build
+
+# --- 2. Protobuf ----------------------------------------------------------
+# `protocol/generated/` est gitignoré : il se génère avant de construire le
+# wheel `athena`, qui doit l'embarquer. La version de grpcio-tools vient du
+# lock, comme dans le Dockerfile de l'Image.
+FROM python:${PYTHON_VERSION}-slim AS proto
+COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=0
+WORKDIR /src
+COPY pyproject.toml uv.lock ./
+COPY protocol/proto ./protocol/proto
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /opt/venv \
+ && uv export --frozen --no-hashes --no-emit-project --extra dev \
+      -o /tmp/requirements.txt \
+ && uv pip install --python /opt/venv/bin/python \
+      "$(grep -E '^grpcio-tools==' /tmp/requirements.txt)" \
+ && /opt/venv/bin/python protocol/proto/generate.py --out /out/protocol/generated
+
+# --- 3. Liste des dépendances du lock ------------------------------------
+# `uv export` rend exactement l'ensemble résolu (transitif compris), déjà
+# filtré selon la plateforme Linux x86_64. Le reste du build n'a donc besoin
+# ni de `uv` ni de résolution : il installe cette liste telle quelle.
+FROM python:${PYTHON_VERSION}-slim AS requirements
+COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
+WORKDIR /src
+COPY pyproject.toml uv.lock ./
+RUN uv export --frozen --no-dev --no-hashes --no-emit-project -o /out/requirements.txt
+
+# --- 4. Wheelhouse manylinux ---------------------------------------------
+# Le wheelhouse est construit sur la glibc de référence manylinux_2_28, la plus
+# ancienne supportée par la matrice (Debian 13, Ubuntu 24.04, Arch). PyAudio
+# n'a pas de wheel Linux : il se compile ici, contre `portaudio-devel`, et le
+# binaire produit reste compatible avec les glibc plus récentes de l'hôte.
+#
+# La pile CUDA du lock (~1 Go) est retirée de la liste : le Serveur et le
+# Client sont CPU seulement. torch est téléchargé à part depuis l'index CPU de
+# PyTorch, sans dépendances, pour que pip ne résolve jamais les paquets
+# `nvidia-*`/`triton` du lock.
+FROM quay.io/pypa/manylinux_2_28_x86_64 AS wheelhouse
+
+# `git` sert uniquement à récupérer openWakeWord (dépendance par URL Git du
+# projet), jamais sur l'hôte.
+RUN dnf install -y epel-release \
+ && dnf install -y portaudio-devel pkgconf-pkg-config git curl \
+ && dnf clean all
+
+COPY --from=requirements /out/requirements.txt /tmp/requirements.txt
+
+# Sources du wheel : le protobuf généré est déjà en place, donc `pip wheel .`
+# l'embarque dans `athena`.
+WORKDIR /src
+COPY pyproject.toml ./
+COPY protocol/ ./protocol/
+COPY plugin_api/ ./plugin_api/
+COPY server/ ./server/
+COPY client/ ./client/
+COPY testkit/ ./testkit/
+COPY --from=proto /out/protocol/generated ./protocol/generated
+
+RUN set -eux; \
+    python_bin=/opt/python/cp312-cp312/bin/python; \
+    torch_version="$(sed -nE 's/^torch==([^ ;]+).*/\1/p' /tmp/requirements.txt | head -n1)"; \
+    test -n "$torch_version"; \
+    # `backports-strenum` est déclaré par ai-edge-litert avec un
+    # `Requires-Python < 3.11` ; pip refuse même de le télécharger depuis
+    # l'index sur 3.12. Le wheel est purement Python et le lock le retient pour
+    # Linux : on le récupère par son URL figée (hash dans uv.lock) et on
+    # l'installe localement avec `--ignore-requires-python`.
+    backports_url="https://files.pythonhosted.org/packages/d6/50/56cf20e2ee5127b603b81d5a69580a1a325083e2b921aa8f067da83927c0/backports_strenum-1.3.1-py3-none-any.whl"; \
+    sed -E '/^(nvidia|cuda|triton|torch|backports-strenum)[-=_]/d' /tmp/requirements.txt > /tmp/requirements-cpu.txt; \
+    mkdir -p /out/wheelhouse; \
+    curl -fsSL --retry 3 -o /out/wheelhouse/backports_strenum-1.3.1-py3-none-any.whl "$backports_url"; \
+    "$python_bin" -m pip download \
+        --no-deps --only-binary=:all: \
+        --dest /out/wheelhouse \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torch==${torch_version}+cpu"; \
+    "$python_bin" -m pip wheel \
+        --no-deps \
+        --ignore-requires-python \
+        --wheel-dir /out/wheelhouse \
+        -r /tmp/requirements-cpu.txt; \
+    # PyAudio est compilé ici, pas depuis un wheel : pip le tague d'abord
+    # `linux_x86_64`, installable seulement sur la glibc de build. On le répare
+    # explicitement en manylinux_2_28 puis on vérifie le tag, pour ne jamais
+    # publier un wheel qui ne s'installe pas sur Debian 13 ou Ubuntu 24.04.
+    auditwheel_bin="$(command -v auditwheel || true)"; \
+    if [ -z "$auditwheel_bin" ]; then \
+        auditwheel_bin="$(find /opt/_internal -type f -path '*/bin/auditwheel' | head -n1)"; \
+    fi; \
+    test -n "$auditwheel_bin"; \
+    pyaudio_wheel="$(ls /out/wheelhouse/[Pp]y[Aa]udio-*.whl 2>/dev/null | head -n1 || true)"; \
+    test -n "$pyaudio_wheel"; \
+    case "$(basename "$pyaudio_wheel")" in \
+        *manylinux_2_28_x86_64.whl) ;; \
+        *) \
+            "$auditwheel_bin" repair --plat manylinux_2_28_x86_64 \
+                --exclude libportaudio.so.2 \
+                --wheel-dir /out/wheelhouse "$pyaudio_wheel"; \
+            rm -f -- "$pyaudio_wheel"; \
+            ;; \
+    esac; \
+    pyaudio_wheel="$(ls /out/wheelhouse/[Pp]y[Aa]udio-*manylinux_2_28_x86_64.whl 2>/dev/null | head -n1 || true)"; \
+    test -n "$pyaudio_wheel"; \
+    "$auditwheel_bin" show "$pyaudio_wheel"; \
+    case "$(basename "$pyaudio_wheel")" in \
+        *manylinux_2_28_x86_64.whl) ;; \
+        *) echo "PyAudio n'est pas tagué manylinux_2_28_x86_64" >&2; exit 1 ;; \
+    esac; \
+    # Le lock épingle openWakeWord par URL Git (aucun wheel cp312 sur PyPI).
+    # Le wheel construit ici porte le bon binaire, mais un `Requires-Dist:
+    # openwakeword @ git+…` ferait retélécharger le dépôt à l'installation,
+    # même avec `--no-index`. Le wheel `athena` déclare donc la version du
+    # wheel présent dans le wheelhouse : l'installation reste hors ligne.
+    ow_wheel="$(ls /out/wheelhouse/openwakeword-*.whl | head -n1)"; \
+    ow_version="$(basename "$ow_wheel" | cut -d- -f2)"; \
+    test -n "$ow_version"; \
+    sed -i -E "s#\"openwakeword @ git\\+[^\"]+\"#\"openwakeword==${ow_version}\"#" pyproject.toml; \
+    grep -q "openwakeword==${ow_version}" pyproject.toml; \
+    "$python_bin" -m pip wheel \
+        --no-deps \
+        --wheel-dir /out/wheelhouse \
+        /src; \
+    ls /out/wheelhouse/athena-*.whl >/dev/null; \
+    ! ls /out/wheelhouse | grep -Eiq '^(nvidia|cuda|triton)'
+
+# --- 5. CPython 3.12 autonome --------------------------------------------
+# python-build-standalone via uv. L'arborescence est normalisée en
+# `python/bin/python3.12`, le chemin que documente le contrat.
+FROM debian:bookworm-slim AS python
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
+ARG PYTHON_VERSION
+RUN uv python install "${PYTHON_VERSION}" \
+      --install-dir /opt/python-dist \
+      --no-bin
+RUN set -eux; \
+    root="$(find /opt/python-dist -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -n1)"; \
+    test -n "$root"; \
+    mkdir -p /out; \
+    if [ -x "$root/bin/python3.12" ]; then \
+        mv "$root" /out/python; \
+    elif [ -x "$root/install/bin/python3.12" ]; then \
+        mv "$root/install" /out/python; \
+    else \
+        echo "CPython autonome introuvable sous $root" >&2; \
+        find "$root" -maxdepth 3 -type f -name 'python*' >&2; \
+        exit 1; \
+    fi; \
+    ln -sf python3.12 /out/python/bin/python3; \
+    /out/python/bin/python3.12 --version
+
+# --- 6. Modèle d'embedding préchauffé ------------------------------------
+# Un venv temporaire installe sentence-transformers depuis le wheelhouse, hors
+# ligne, puis télécharge le modèle dans HF_HOME. Le cache produit part dans
+# l'archive ; `HF_HUB_OFFLINE=1` suffit ensuite au démarrage.
+FROM quay.io/pypa/manylinux_2_28_x86_64 AS models
+COPY --from=wheelhouse /out/wheelhouse /wheelhouse
+RUN /opt/python/cp312-cp312/bin/python -m venv /opt/model-venv \
+ && /opt/model-venv/bin/python -m pip install \
+      --ignore-requires-python \
+      --no-index --find-links /wheelhouse sentence-transformers \
+ && HF_HOME=/out/models /opt/model-venv/bin/python -c \
+      "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')" \
+ && rm -rf /opt/model-venv
+
+# --- 7. Assemblage de l'archive ------------------------------------------
+FROM debian:bookworm-slim AS archive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends coreutils gzip tar \
+ && rm -rf /var/lib/apt/lists/*
+
+ARG VERSION=0.0.0
+ARG SOURCE_DATE_EPOCH=1704067200
+
+WORKDIR /assembly
+COPY --from=wheelhouse /out/wheelhouse ./athena/wheelhouse
+COPY --from=python /out/python ./athena/python
+COPY --from=models /out/models ./athena/models
+COPY --from=web /build/web/dist ./athena/web/dist
+COPY plugins/ ./athena/plugins/
+COPY install.sh ./athena/install.sh
+
+RUN set -eux; \
+    test -n "${VERSION}"; \
+    printf '%s\n' "${VERSION}" > athena/VERSION; \
+    chmod 0755 athena/install.sh; \
+    ( cd athena \
+      && find . -type f ! -name SHA256SUMS -printf '%P\0' \
+         | LC_ALL=C sort -z \
+         | xargs -0 sha256sum > SHA256SUMS ); \
+    find athena -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +; \
+    mkdir -p /out; \
+    tar --sort=name \
+        --owner=0 --group=0 --numeric-owner \
+        --mtime="@${SOURCE_DATE_EPOCH}" \
+        -C . -czf /out/athena-linux-x86_64.tar.gz athena; \
+    ls -lh /out/athena-linux-x86_64.tar.gz
+
+# Export local minimal : `--output type=local` ne dépose que le tarball.
+FROM scratch AS artifact
+COPY --from=archive /out/athena-linux-x86_64.tar.gz /athena-linux-x86_64.tar.gz

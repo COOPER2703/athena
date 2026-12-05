@@ -1,0 +1,56 @@
+#!/usr/bin/expect -f
+#
+# Pilote la confirmation réelle de `install.sh --purge` (#223) sur un pty.
+#
+# Usage : purge.exp <wrong|confirm> <code attendu> [log]
+#
+#   wrong     tape autre chose que PURGE : rien ne doit être supprimé, code 1
+#   confirm   tape exactement PURGE : tout est effacé, code 0
+#
+# Sortie : 0 si install.sh rend le code attendu, 1 sur délai, 2 sur usage.
+
+set timeout 1800
+
+if {[llength $argv] < 2} {
+    puts stderr "usage : purge.exp <wrong|confirm> <code attendu> \[log\]"
+    exit 2
+}
+
+set mode [lindex $argv 0]
+set expected [lindex $argv 1]
+if {[llength $argv] >= 3} {
+    set logfile [lindex $argv 2]
+} else {
+    set logfile ""
+}
+if {$logfile ne ""} {
+    log_file -a $logfile
+}
+
+spawn bash /work/install.sh --purge
+
+expect {
+    -re {Tapez PURGE en toutes lettres pour confirmer : } {
+        if {$mode eq "confirm"} {
+            send "PURGE\r"
+        } else {
+            send "NON, je réfléchis\r"
+        }
+        exp_continue
+    }
+    eof {}
+    timeout {
+        puts stderr "ÉCHEC : install.sh --purge n'a pas terminé dans le délai imparti."
+        exit 1
+    }
+}
+
+set result [wait]
+set code [lindex $result 3]
+
+if {$code != $expected} {
+    puts stderr "ÉCHEC : install.sh --purge a rendu le code $code (attendu $expected)."
+    exit 1
+}
+
+exit 0

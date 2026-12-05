@@ -1,0 +1,69 @@
+#!/usr/bin/expect -f
+#
+# Pilote les vraies invites du mode --headless (#222) sur une **instance
+# existante** : le Compte a déjà été créé par un passage précédent. Le script
+# doit donc proposer une connexion, jamais repasser par le setup.
+#
+# Usage : headless-login.exp <archive.tar.gz> [log]
+#
+# Aucune clé maître n'est attendue : l'Installation existe déjà. La clé Gemini
+# est rendue effective par le drop-in systemd du harnais, donc Entrée passe.
+#
+# Sortie : 0 si install.sh rend 0, 1 sur délai, 2 sur usage.
+
+set timeout 1800
+
+if {[llength $argv] < 1} {
+    puts stderr "usage : headless-login.exp <archive> \[log\]"
+    exit 2
+}
+
+set archive [lindex $argv 0]
+if {[llength $argv] >= 2} {
+    set logfile [lindex $argv 1]
+} else {
+    set logfile ""
+}
+if {$logfile ne ""} {
+    log_file -a $logfile
+}
+
+set username "tester"
+set password "correct-horse-battery"
+
+spawn bash /work/install.sh --archive $archive --headless
+
+expect {
+    -re {Choix \[1\] : } {
+        # Serveur seul : le scénario de connexion ne modifie pas le client.
+        send "1\r"
+        exp_continue
+    }
+    -re {Nom d'utilisateur : } {
+        send "$username\r"
+        exp_continue
+    }
+    -re {Mot de passe : } {
+        send "$password\r"
+        exp_continue
+    }
+    -re {Clé Gemini \(Entrée pour passer\) : } {
+        send "\r"
+        exp_continue
+    }
+    eof {}
+    timeout {
+        puts stderr "ÉCHEC : install.sh --headless (connexion) n'a pas terminé dans le délai imparti."
+        exit 1
+    }
+}
+
+set result [wait]
+set code [lindex $result 3]
+
+if {$code != 0} {
+    puts stderr "ÉCHEC : install.sh --headless (connexion) a rendu le code $code (attendu 0)."
+    exit 1
+}
+
+exit 0

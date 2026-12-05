@@ -50,6 +50,13 @@ class BlockingFakeAudio(FakeAudio):
         return b""
 
 
+class FailingInputAudio(FakeAudio):
+    """Audio dont l'ouverture du micro échoue (absent, PortAudio indisponible)."""
+
+    async def start_input(self) -> None:
+        raise OSError("No Default Input Device Available")
+
+
 class BlockingWriteAudio(BlockingFakeAudio):
     """Audio dont l'écriture reste en cours tant que le test ne la libère pas."""
 
@@ -159,6 +166,7 @@ def make_app(
     transport: FakeTransport | None = None,
     detector: FakeDetector | None = None,
     clock: Any = None,
+    on_audio_unavailable: Any = None,
 ) -> ClientApp:
     return ClientApp(
         cfg or AppConfig(),
@@ -166,6 +174,7 @@ def make_app(
         transport=transport or FakeTransport(),
         detector=detector,
         clock=clock,
+        on_audio_unavailable=on_audio_unavailable,
     )
 
 
@@ -177,6 +186,37 @@ def test_listener_is_registered_on_transport() -> None:
 
 def test_starts_listening() -> None:
     assert make_app().state is ClientState.LISTENING
+
+
+def test_missing_microphone_keeps_the_transport_running() -> None:
+    """Sans micro, le client reste couplé : la page et le push-to-talk survivent.
+
+    Un poste sans entrée audio (ou une sandbox sans /dev/snd) ne doit pas
+    empêcher le handshake du transport : l'Installation headless attend que la
+    page passe à « connected » même quand Seule la sortie est disponible.
+    """
+
+    async def scenario() -> None:
+        transport = FakeTransport()
+        audio = FailingInputAudio()
+        messages: list[str] = []
+        app = make_app(
+            audio=audio,
+            transport=transport,
+            on_audio_unavailable=messages.append,
+        )
+        runner = asyncio.create_task(app.run())
+        try:
+            await wait_until(lambda: transport.connected)
+            await asyncio.sleep(0)
+            assert not runner.done(), "le transport ne doit pas être coupé"
+            assert messages and "input device" in messages[0].lower()
+            assert audio.closed, "le flux audio à moitié ouvert doit être refermé"
+        finally:
+            app.stop()
+            await runner
+
+    asyncio.run(scenario())
 
 
 def test_tap_sends_session_start() -> None:

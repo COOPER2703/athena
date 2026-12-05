@@ -12,6 +12,8 @@ settings.db
 master.key
 node_modules/
 web/dist/
+# Artefact de release (#218) : construit par `make release-archive`, jamais commité.
+dist/
 # Rapports et traces des parcours navigateur (#179).
 web/test-results/
 web/playwright-report/

@@ -46,12 +46,14 @@ class ClientApp:
         detector: WakeWordDetector | None = None,
         clock: Callable[[], float] | None = None,
         on_ready: Callable[[], None] | None = None,
+        on_audio_unavailable: Callable[[str], None] | None = None,
     ) -> None:
         self._cfg = cfg
         self._audio = audio
         self._transport = transport
         self._detector = detector
         self._on_ready = on_ready
+        self._on_audio_unavailable = on_audio_unavailable
         # Une erreur d'inférence condamne la Veille pour le reste du processus :
         # le push-to-talk, lui, ne dépend pas du détecteur.
         self._detector_failed = False
@@ -195,12 +197,30 @@ class ClientApp:
         tasks = [transport_task]
 
         try:
-            await self._audio.start_input()
-            await self._audio.start_output()
-            tasks.append(asyncio.create_task(self._capture_loop()))
-            tasks.append(asyncio.create_task(self._playback_loop()))
+            # Un poste sans micro (ou une sandbox sans /dev/snd) ne doit pas
+            # couper le transport : la page de couplage et l'Installation
+            # headless ont besoin du handshake même quand l'audio manque.
+            audio_ready = True
+            try:
+                await self._audio.start_input()
+                await self._audio.start_output()
+            except Exception as exc:
+                audio_ready = False
+                log.warning("Audio indisponible, transport maintenu : %s", exc)
+                self._notify_audio_unavailable(exc)
+                # Une ouverture partielle (entrée OK, sortie refusée) ne doit
+                # pas garder le périphérique : on referme tout de suite.
+                try:
+                    await self._audio.close()
+                except Exception:
+                    log.exception("Fermeture de l'audio indisponible ignorée")
+
+            if audio_ready:
+                tasks.append(asyncio.create_task(self._capture_loop()))
+                tasks.append(asyncio.create_task(self._playback_loop()))
             tasks.append(asyncio.create_task(self._stopped.wait()))
-            self._notify_ready()
+            if audio_ready:
+                self._notify_ready()
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in tasks:
@@ -234,6 +254,21 @@ class ClientApp:
             callback()
         except Exception:
             log.exception("Échec du callback de démarrage ignoré")
+
+    def _notify_audio_unavailable(self, exc: BaseException) -> None:
+        """Signale l'audio indisponible sans interrompre le transport.
+
+        La page reste vivante et affiche la cause ; l'échec de ce callback ne
+        doit jamais faire tomber le client.
+        """
+        callback = self._on_audio_unavailable
+        if callback is None:
+            return
+        message = str(exc).strip() or "Micro indisponible."
+        try:
+            callback(message)
+        except Exception:
+            log.exception("Échec du callback d'audio indisponible ignoré")
 
     def _close_detector(self) -> None:
         detector = self._detector

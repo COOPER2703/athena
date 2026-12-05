@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+#
+# Image jetable du harnais d'installation (#219) : Debian 13 avec systemd.
+#
+# Le conteneur tourne avec `--privileged --cgroupns=host` et le cgroup de
+# l'hôte monté en écriture ; `run-in-container.sh` y installe Athena depuis une
+# archive réelle (`--archive`), pilote les invites avec `expect`, puis vérifie
+# le service, les ports et les fichiers. Voir `e2e/install/README.md`.
+#
+# L'utilisateur `tester` (UID 1000) a sudo sans mot de passe : install.sh
+# refuse root et escalade étape par étape, comme sur un vrai poste.
+
+FROM debian:trixie
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    container=docker \
+    LANG=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        systemd systemd-sysv dbus libpam-systemd dbus-user-session \
+        sudo expect curl ca-certificates iproute2 procps util-linux \
+        netcat-openbsd \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --uid 1000 --shell /bin/bash tester \
+ && printf 'tester ALL=(ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/tester \
+ && chmod 0440 /etc/sudoers.d/tester
+
+# systemd est PID 1 ; SIGRTMIN+3 déclenche un arrêt propre via `docker stop`.
+STOPSIGNAL SIGRTMIN+3
+CMD ["/lib/systemd/systemd"]
