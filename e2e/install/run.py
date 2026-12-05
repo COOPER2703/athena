@@ -5,6 +5,8 @@ Construit l'image de la distribution demandée (Debian 13 ou Arch), lance un
 conteneur privilégié avec systemd, y exécute les scénarios de
 ``run-in-container.sh`` sur une archive **réelle** (``--archive`` ou
 ``ATHENA_E2E_ARCHIVE``), simule un redémarrage de la machine, puis nettoie.
+Les scénarios couvrent l'installation, le mode Console, le client desktop et
+l'Installation ``--headless`` (#222).
 
 Les deux distributions passent **exactement les mêmes assertions** : seul
 l'image et les noms de conteneurs changent. ``--distro both`` exécute Debian
@@ -230,7 +232,7 @@ def copy_harness(distro: Distro, archive: Path) -> None:
 def run_main_scenario(distro: Distro) -> None:
     log(
         "scénarios : refus, installation, loopback, Compte, mode Console, "
-        "seconde passe, client",
+        "seconde passe, client, --headless",
         distro,
     )
     docker("exec", distro.container, "bash", "/work/run-in-container.sh")

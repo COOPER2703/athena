@@ -137,14 +137,36 @@ Client desktop (#220), dans le même conteneur :
 - sans micro dans le conteneur, l'avertissement « Veille indisponible » est
   présent et la page reste vivante.
 
+Mode `--headless` (#222), à la fin du même conteneur :
+
+- le harnais repart d'une instance neuve (bases d'auth et de réglages et
+  `master.key` retirés, service redémarré) ;
+- **scénario a — clé refusée** : `expect/headless.exp` choisit le menu `1`,
+  répond aux vraies invites (nom, mot de passe deux fois, confirmation de la
+  clé maître, clé Gemini), saisit une fausse clé Gemini ; le validateur réel la
+  refuse, le message est lisible, l'Installation reste incomplète et
+  `install.sh` sort en **code 3** ; aucun navigateur n'est ouvert ;
+- **scénario b — Installation complète** : un drop-in systemd fournit une clé
+  Gemini factice effective ; `headless.exp` choisit le menu `2`, répond aux
+  mêmes invites et appuie sur Entrée à l'invite Gemini ; `setup_required` vaut
+  `false`, `installation_complete` vaut `true`, le Jeton stable
+  `athena-local-client` est forgé, `~/.config/athena/client.json` est `0600`
+  (dossier `0700`) avec `server_url` et `access_token`, et
+  `GET /api/state` atteint `connected` ;
+- la clé maître n'apparaît pas dans le home (aucune copie, aucun fichier
+  `master.key`), et `expect` coupe sa journalisation pendant l'affichage ; le
+  Jeton n'apparaît dans aucune sortie persistée (journaux du harnais et
+  `/var/log/athena`) ;
+- les ports 8765, 8766 et 8767 restent liés en loopback avec la clé effective.
+
 ## Limites assumées
 
 - Aucune session PipeWire ni micro réel : la Veille, le couplage audio et le
   push-to-talk ne sont pas automatisés. La **checklist manuelle PipeWire** de
-  `docs/deploiement-local.md` (section 4) les couvre.
-- La clé Gemini factice ouvre les Surfaces sans appel réseau ; le validateur
-  réel et le parcours `--headless` appartiennent à #222. Le mode Console (#221)
-  est couvert jusque-là, y compris l'attente sans Entrée.
+  `docs/deploiement-local.md` (section 5) les couvre.
+- La clé Gemini factice du mode Console (#221) ouvre les Surfaces sans appel
+  réseau ; le mode `--headless` (#222) exerce séparément le refus du vrai
+  validateur et le parcours complet, y compris le Jeton et le client connecté.
 - Arch et Debian sont des conteneurs, pas des postes réels : ni session
   graphique réelle ni PipeWire. La matrice prouve l'installation systemd et le
   client sandboxé, pas le rendu audio.

@@ -13,10 +13,11 @@
 # Le mode Console guidé (#221) est le mode par défaut : après un démarrage sain,
 # il ouvre la Console, attend la fin de l'Installation (Entrée ou 30 minutes au
 # plus) puis ouvre la page du client et rappelle où créer un Jeton. Le mode
-# `--headless` (#222) et le cycle de vie (#223) restent à livrer : leurs points
-# d'extension existent plus bas. La collecte de l'archive, la somme SHA-256,
-# l'extraction et la lecture de `VERSION` viennent du squelette #218 et restent
-# utilisables.
+# `--headless` (#222) fait tout au terminal, sans navigateur : setup ou login,
+# clé maître affichée une seule fois, clé Gemini facultative, puis forge et
+# écriture du Jeton du client local. Le cycle de vie (#223) reste à livrer.
+# La collecte de l'archive, la somme SHA-256, l'extraction et la lecture de
+# `VERSION` viennent du squelette #218 et restent utilisables.
 #
 # Codes de sortie (décision figée du déploiement local) :
 #   0    succès (service sain, Installation complète ou explicitement passée)
@@ -64,6 +65,7 @@ readonly CONSOLE_BROWSER_URL="http://localhost:8767"
 readonly CLIENT_SERVICE_NAME="athena-client.service"
 readonly CLIENT_PAGE_URL="http://127.0.0.1:8768"
 readonly CLIENT_SERVER_URL="ws://127.0.0.1:8765"
+readonly CLIENT_TOKEN_NAME="athena-local-client"
 readonly MIN_FREE_KIB=$((2 * 1024 * 1024)) # 2 Gio
 
 readonly MANAGED_PORTS=(8765 8766 8767 8768)
@@ -79,6 +81,7 @@ OPT_ARCHIVE=""
 WANT_CLIENT=0
 CLIENT_INSTALLED=0
 CLIENT_STARTED=0
+CLIENT_TOKEN_WRITTEN=0
 
 WORK_DIR=""
 ARCHIVE_PATH=""
@@ -117,8 +120,13 @@ Par défaut, le mode Console ouvre http://localhost:8767 dès que le service est
 sain, attend la fin de l'Installation (Entrée ou 30 minutes au plus), puis
 ouvre la page du client s'il est installé et rappelle où créer un Jeton.
 
+Avec --headless, tout se fait au terminal, sans navigateur : création du Compte
+ou connexion, clé maître affichée une seule fois, clé Gemini facultative, puis
+Jeton du client local forgé et écrit dans son fichier de couplage. Une clé
+Gemini refusée laisse l'Installation incomplète et sort en code 3.
+
 Options :
-  --headless             Tout faire dans le terminal, sans navigateur (à venir).
+  --headless             Tout faire dans le terminal, sans navigateur.
   --version <tag>        Version à installer (asset fixe sous releases/download/<tag>).
   --archive <chemin|url> Archive de release locale ou URL (sinon : dernière release).
   --uninstall            Désinstaller en conservant l'état (ticket #223, à venir).
@@ -864,9 +872,12 @@ version_matches() {
 # --- Récapitulatif --------------------------------------------------------
 
 print_summary() {
-    local pending=0
+    local pending=0 coupling_note="(URL seule, aucun Jeton)"
     if installation_pending; then
         pending=1
+    fi
+    if [[ "$CLIENT_TOKEN_WRITTEN" -eq 1 ]]; then
+        coupling_note="(URL et Jeton, jamais réaffiché)"
     fi
 
     printf '\n'
@@ -889,7 +900,7 @@ EOF
     if [[ "$CLIENT_INSTALLED" -eq 1 ]]; then
         cat <<EOF
 Client desktop : ${CLIENT_SERVICE_NAME} (systemd --user)
-Couplage       : ${HOME}/.config/athena/client.json (URL seule, aucun Jeton)
+Couplage       : ${HOME}/.config/athena/client.json ${coupling_note}
 Page locale    : ${CLIENT_PAGE_URL}/
 EOF
         if [[ "$CLIENT_STARTED" -eq 1 ]]; then
@@ -901,9 +912,13 @@ EOF
 État client    : installé et activé ; démarrera à la prochaine ouverture de session
 EOF
         fi
-        cat <<EOF
+        if [[ "$CLIENT_TOKEN_WRITTEN" -ne 1 ]]; then
+            cat <<EOF
 
 Créer un Jeton : Console → Réglages → Jetons d'accès, puis collez-le dans la page.
+EOF
+        fi
+        cat <<EOF
 Commandes utiles :
   systemctl --user status athena-client
   journalctl --user -u athena-client -f
@@ -939,20 +954,22 @@ install_server() {
     enable_and_start_service
 }
 
-# Tronc commun du parcours normal et des no-op : santé, SPA, client éventuel,
-# puis le mode choisi. Le mode Console est le défaut (#221) ; `--headless`
-# garde le comportement d'attente de #222 (parcours terminal à venir).
+# Tronc commun du parcours normal et des no-op : santé, SPA, puis le mode
+# choisi. Le mode Console est le défaut (#221) ; `--headless` fait toute
+# l'Installation au terminal et ne passe jamais par `run_console_mode`.
 finish_installation() {
     wait_for_health
     verify_spa
+    if [[ $OPT_HEADLESS -eq 1 ]]; then
+        local status=0
+        run_headless_mode || status=$?
+        print_summary
+        exit "$status"
+    fi
     if [[ "$WANT_CLIENT" -eq 1 ]]; then
         install_client
     fi
-    if [[ $OPT_HEADLESS -eq 1 ]]; then
-        print_summary
-    else
-        run_console_mode
-    fi
+    run_console_mode
 }
 
 # --- Client desktop (#220) ------------------------------------------------
@@ -1224,11 +1241,642 @@ run_console_mode() {
     print_summary
 }
 
-# --- Points d'extension des tickets suivants (#222 à #223) ----------------
+# --- Installation --headless (#222) ---------------------------------------
+
+# Le mode headless est un vrai client de l'API de la Console : cookie jar
+# privé, Origin sur chaque mutation, corps JSON passés par fichier (jamais un
+# secret en argument de commande), et lecture des réponses par le Python du
+# release. Aucun navigateur n'est ouvert.
+
+headless_cookie_jar() {
+    printf '%s\n' "${WORK_DIR}/console-cookies"
+}
+
+require_curl_for_headless() {
+    command -v curl >/dev/null 2>&1 \
+        || die 2 "curl est requis pour l'Installation --headless (client HTTP de l'installateur introuvable)."
+}
+
+# Répertoire de travail (déjà créé par main) et cookie jar en 0600. Le jar est
+# supprimé avec le répertoire par le trap cleanup.
+prepare_headless_http() {
+    if [[ -z "$WORK_DIR" ]]; then
+        WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/athena-install.XXXXXX")" \
+            || die 2 "impossible de créer un répertoire de travail temporaire."
+    fi
+    [[ -d "$WORK_DIR" ]] || mkdir -p -- "$WORK_DIR"
+    local jar
+    jar="$(headless_cookie_jar)"
+    ( umask 077; : > "$jar" )
+    chmod 0600 "$jar"
+}
+
+# api_request <méthode> <chemin> <fichier de réponse> [corps]
+# Imprime le code HTTP (000 si curl a échoué). Le corps est toujours lu dans
+# un fichier par --data-binary : aucun secret ne traverse les arguments.
+api_request() {
+    local method="$1"
+    local path="$2"
+    local response_file="$3"
+    local body_file="${4:-}"
+    local jar
+    jar="$(headless_cookie_jar)"
+
+    local -a arguments=(
+        curl --silent --show-error --max-time 30
+        --output "$response_file"
+        --write-out '%{http_code}'
+        -b "$jar"
+        -c "$jar"
+        --header "Origin: ${CONSOLE_URL}"
+        --request "$method"
+    )
+    if [[ -n "$body_file" ]]; then
+        arguments+=(--header 'Content-Type: application/json')
+        arguments+=(--data-binary "@${body_file}")
+    fi
+    arguments+=("${CONSOLE_URL}${path}")
+
+    local status
+    if ! status="$("${arguments[@]}")"; then
+        printf '000'
+        return 0
+    fi
+    if [[ -f "$jar" ]]; then
+        relax_cookie_jar "$jar"
+    fi
+    printf '%s' "$status"
+}
+
+# Le Ticket Console est posé « Secure ». Un navigateur l'accepte sur la boucle
+# locale, mais curl refuse de renvoyer un cookie Secure en http. Le jar reste
+# privé (0600) et temporaire : pour ces appels locaux, le drapeau est ramené à
+# FALSE, comme le navigateur traite déjà 127.0.0.1 comme une origine sûre.
+relax_cookie_jar() {
+    local jar="$1"
+    local temporary="${jar}.tmp"
+    [[ -s "$jar" ]] || return 0
+    awk -F '\t' 'BEGIN { OFS = "\t" } NF >= 7 { $4 = "FALSE" } { print }' \
+        "$jar" > "$temporary"
+    chmod 0600 "$temporary"
+    mv -- "$temporary" "$jar"
+}
+
+# Lit un champ JSON avec le Python du release (repli python3, puis grep).
+# Imprime true/false pour les booléens ; rend 1 si le champ est absent ou nul.
+json_field() {
+    local file="$1"
+    local field="$2"
+    local python_bin
+    [[ -r "$file" ]] || return 1
+
+    python_bin="${CURRENT_LINK}/venv/bin/python"
+    if [[ ! -x "$python_bin" ]]; then
+        python_bin="$(command -v python3 2>/dev/null || true)"
+    fi
+    if [[ -n "$python_bin" && -x "$python_bin" ]]; then
+        "$python_bin" - "$file" "$field" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    raise SystemExit(1)
+field = sys.argv[2]
+if not isinstance(data, dict) or field not in data or data[field] is None:
+    raise SystemExit(1)
+value = data[field]
+if isinstance(value, bool):
+    print("true" if value else "false")
+else:
+    print(value)
+PY
+        return
+    fi
+
+    case "$field" in
+        setup_required|authenticated|gemini_configured|installation_complete|restart_required|secrets_unreadable)
+            if grep -Eq "\"${field}\"[[:space:]]*:[[:space:]]*true" "$file"; then
+                printf 'true\n'
+            elif grep -Eq "\"${field}\"[[:space:]]*:[[:space:]]*false" "$file"; then
+                printf 'false\n'
+            else
+                return 1
+            fi
+            ;;
+        *)
+            local value
+            value="$(grep -Eo "\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$file" \
+                | head -n 1 | sed -E 's/.*"([^"]*)"$/\1/')"
+            [[ -n "$value" ]] || return 1
+            printf '%s\n' "$value"
+            ;;
+    esac
+}
+
+# Encode une valeur en chaîne JSON. La valeur arrive par stdin : elle n'est
+# jamais un argument de processus.
+json_encode_text() {
+    local value="$1"
+    local python_bin
+    python_bin="${CURRENT_LINK}/venv/bin/python"
+    if [[ ! -x "$python_bin" ]]; then
+        python_bin="$(command -v python3 2>/dev/null || true)"
+    fi
+    if [[ -n "$python_bin" && -x "$python_bin" ]]; then
+        printf '%s' "$value" \
+            | "$python_bin" -c 'import json, sys; sys.stdout.write(json.dumps(sys.stdin.read()))'
+        return
+    fi
+
+    local escaped="$value"
+    escaped="${escaped//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    escaped="${escaped//$'\n'/\\n}"
+    escaped="${escaped//$'\r'/\\r}"
+    escaped="${escaped//$'\t'/\\t}"
+    printf '"%s"' "$escaped"
+}
+
+write_json_credentials() {
+    local path="$1"
+    local username="$2"
+    local password="$3"
+    {
+        printf '{"username":'
+        json_encode_text "$username"
+        printf ',"password":'
+        json_encode_text "$password"
+        printf '}\n'
+    } > "$path"
+    chmod 0600 "$path"
+}
+
+write_json_value() {
+    local path="$1"
+    local value="$2"
+    {
+        printf '{"value":'
+        json_encode_text "$value"
+        printf '}\n'
+    } > "$path"
+    chmod 0600 "$path"
+}
+
+write_json_client_token() {
+    local path="$1"
+    local name="$2"
+    {
+        printf '{"name":'
+        json_encode_text "$name"
+        printf ',"kind":"client"}\n'
+    } > "$path"
+    chmod 0600 "$path"
+}
+
+prompt_username() {
+    local username=""
+    while true; do
+        printf "Nom d'utilisateur : " > /dev/tty
+        if ! IFS= read -r username < /dev/tty; then
+            die 2 "lecture du nom d'utilisateur interrompue."
+        fi
+        username="${username#"${username%%[![:space:]]*}"}"
+        username="${username%"${username##*[![:space:]]}"}"
+        if [[ -n "$username" ]]; then
+            printf '%s\n' "$username"
+            return 0
+        fi
+        printf "Le nom d'utilisateur ne peut pas être vide.\n" > /dev/tty
+    done
+}
+
+# Demande le mot de passe deux fois (read -s sur /dev/tty), boucle tant qu'il
+# est trop court ou différent. Le mot de passe ne sort que par stdout, pour
+# être capturé en variable : jamais affiché, jamais journalisé.
+prompt_password() {
+    local minimum="$1"
+    local password=""
+    local confirmation=""
+    while true; do
+        printf 'Mot de passe (au moins %s caractères) : ' "$minimum" > /dev/tty
+        if ! IFS= read -r -s password < /dev/tty; then
+            die 2 "lecture du mot de passe interrompue."
+        fi
+        printf '\n' > /dev/tty
+        if (( ${#password} < minimum )); then
+            printf 'Trop court : %s caractères minimum.\n' "$minimum" > /dev/tty
+            continue
+        fi
+        printf 'Confirmez le mot de passe : ' > /dev/tty
+        if ! IFS= read -r -s confirmation < /dev/tty; then
+            die 2 "lecture de la confirmation interrompue."
+        fi
+        printf '\n' > /dev/tty
+        if [[ "$password" != "$confirmation" ]]; then
+            printf 'Les mots de passe ne correspondent pas. Recommencez.\n' > /dev/tty
+            continue
+        fi
+        printf '%s\n' "$password"
+        return 0
+    done
+}
+
+# Un secret saisi une fois, sans écho, jamais journalisé.
+prompt_secret_once() {
+    local prompt="$1"
+    local secret=""
+    printf '%s' "$prompt" > /dev/tty
+    if ! IFS= read -r -s secret < /dev/tty; then
+        die 2 "lecture interrompue."
+    fi
+    printf '\n' > /dev/tty
+    printf '%s\n' "$secret"
+}
+
+prompt_gemini_key() {
+    prompt_secret_once 'Clé Gemini (Entrée pour passer) : '
+}
+
+confirm_enter() {
+    local prompt="$1"
+    printf '%s' "$prompt" > /dev/tty
+    IFS= read -r _ < /dev/tty || true
+}
+
+# La clé maître n'est affichée qu'ici, une seule fois, sur /dev/tty : ni
+# stdout (qui peut être journalisé), ni fichier, ni récapitulatif.
+display_master_key_once() {
+    local master_key="$1"
+    {
+        printf '\n'
+        printf '=== Clé maître (affichée UNE SEULE FOIS) ===\n'
+        printf '%s\n' "$master_key"
+        printf 'Sauvegardez-la avec %s/settings.db ; elle ne sera plus jamais affichée.\n' "$STATE_DIR"
+        printf '============================================\n'
+    } > /dev/tty
+}
+
+fetch_session() {
+    local destination="$1"
+    local status
+    status="$(api_request GET /api/session "$destination")"
+    [[ "$status" == 200 ]] \
+        || die 2 "GET /api/session a échoué (HTTP ${status}). Le service est-il sain ?"
+}
+
+# Crée le Compte sur une instance neuve. Rend 2 si un Compte existe déjà
+# (409 inattendu) pour que l'appelant bascule sur la connexion.
+headless_setup() {
+    local session="$1"
+    local minimum username password body response status
+    minimum="$(json_field "$session" password_min_length 2>/dev/null || true)"
+    [[ "$minimum" =~ ^[0-9]+$ ]] || minimum=12
+
+    username="$(prompt_username)"
+    password="$(prompt_password "$minimum")"
+    body="${WORK_DIR}/setup-request.json"
+    response="${WORK_DIR}/setup-response.json"
+    write_json_credentials "$body" "$username" "$password"
+    unset password
+
+    status="$(api_request POST /api/setup "$response" "$body")"
+    rm -f -- "$body"
+
+    case "$status" in
+        200) ;;
+        409)
+            warn "un Compte existe déjà sur cette instance : bascule sur la connexion."
+            return 2
+            ;;
+        *)
+            warn "création du Compte refusée (HTTP ${status}) : $(json_field "$response" message 2>/dev/null || printf 'réponse illisible')"
+            return 1
+            ;;
+    esac
+
+    local master_key
+    if master_key="$(json_field "$response" master_key 2>/dev/null)"; then
+        display_master_key_once "$master_key"
+        confirm_enter 'Appuyez sur Entrée une fois la clé maître sauvegardée : '
+    else
+        warn "aucune clé maître rendue par cette Installation (elle existait déjà ?)."
+    fi
+    return 0
+}
+
+# Connexion à une instance existante : au plus trois tentatives, message
+# lisible sur 401 (identifiants) et sur 429 (blocage temporaire).
+headless_login() {
+    local session="$1"
+    local minimum attempt username password body response status message
+    minimum="$(json_field "$session" password_min_length 2>/dev/null || true)"
+    [[ "$minimum" =~ ^[0-9]+$ ]] || minimum=12
+
+    for attempt in 1 2 3; do
+        username="$(prompt_username)"
+        password="$(prompt_secret_once 'Mot de passe : ')"
+        body="${WORK_DIR}/login-request.json"
+        response="${WORK_DIR}/login-response.json"
+        write_json_credentials "$body" "$username" "$password"
+        unset password
+
+        status="$(api_request POST /api/login "$response" "$body")"
+        rm -f -- "$body"
+        case "$status" in
+            200)
+                log "connexion réussie en tant que ${username}"
+                return 0
+                ;;
+            401)
+                warn "identifiants incorrects (tentative ${attempt}/3)."
+                ;;
+            429)
+                message="$(json_field "$response" message 2>/dev/null || true)"
+                warn "connexion temporairement bloquée : ${message:-trop de tentatives, réessayez plus tard.}"
+                return 1
+                ;;
+            *)
+                message="$(json_field "$response" message 2>/dev/null || true)"
+                warn "connexion refusée (HTTP ${status}) : ${message:-réponse illisible}."
+                ;;
+        esac
+    done
+
+    warn "connexion impossible après 3 tentatives. L'Installation reste incomplète."
+    return 1
+}
+
+# Clé Gemini facultative : Entrée passe, sinon validation réelle par le
+# Serveur. Un refus (400) n'est pas fatal mais rend l'Installation incomplète
+# et se traduit par le code 3.
+headless_submit_gemini() {
+    local session="${1:-}"
+    local key body response status message configured="false"
+    if [[ -n "$session" ]]; then
+        configured="$(json_field "$session" gemini_configured 2>/dev/null || printf 'false')"
+    fi
+    key="$(prompt_gemini_key)"
+    if [[ -z "${key//[[:space:]]/}" ]]; then
+        if [[ "$configured" == "true" ]]; then
+            log "clé Gemini déjà effective : aucune saisie nécessaire."
+        else
+            log "clé Gemini passée : l'Installation restera incomplète tant qu'aucune clé n'est enregistrée."
+        fi
+        return 0
+    fi
+
+    body="${WORK_DIR}/gemini-request.json"
+    response="${WORK_DIR}/gemini-response.json"
+    write_json_value "$body" "$key"
+    unset key
+
+    status="$(api_request PUT /api/secrets/GEMINI_API_KEY "$response" "$body")"
+    rm -f -- "$body"
+
+    case "$status" in
+        200)
+            log "clé Gemini validée par un appel réel et enregistrée"
+            return 0
+            ;;
+        400)
+            message="$(json_field "$response" message 2>/dev/null || true)"
+            warn "clé Gemini refusée : ${message:-la vérification a échoué.}"
+            warn "l'Installation reste incomplète ; la Console permet de réessayer (Réglages → Secrets)."
+            return 3
+            ;;
+        *)
+            message="$(json_field "$response" message 2>/dev/null || true)"
+            warn "clé Gemini refusée ou invérifiable (HTTP ${status}) : ${message:-réponse illisible}."
+            warn "l'Installation reste incomplète tant qu'aucune clé Gemini utilisable n'est enregistrée."
+            return 3
+            ;;
+    esac
+}
+
+# Identifiants des Jetons portant ce nom et non révoqués, un par ligne.
+json_token_ids() {
+    local file="$1"
+    local name="$2"
+    local python_bin
+    python_bin="${CURRENT_LINK}/venv/bin/python"
+    if [[ ! -x "$python_bin" ]]; then
+        python_bin="$(command -v python3 2>/dev/null || true)"
+    fi
+    [[ -n "$python_bin" && -x "$python_bin" ]] || return 1
+
+    "$python_bin" - "$file" "$name" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    raise SystemExit(1)
+tokens = data.get("tokens", []) if isinstance(data, dict) else []
+for token in tokens:
+    if token.get("name") == sys.argv[2] and not token.get("revoked_at"):
+        identifier = token.get("id")
+        if identifier:
+            print(identifier)
+PY
+}
+
+# Révoque un Jeton existant du même nom, puis en forge un neuf : le Jeton
+# stable ne s'accumule pas à chaque passage. Le secret part dans la variable
+# CLIENT_ACCESS_TOKEN, jamais sur stdout.
+forge_client_token() {
+    local listing="${WORK_DIR}/tokens.json"
+    local revoke="${WORK_DIR}/token-revoke.json"
+    local body="${WORK_DIR}/token-request.json"
+    local created="${WORK_DIR}/token-created.json"
+    local status identifier secret
+
+    status="$(api_request GET /api/tokens "$listing")"
+    if [[ "$status" != 200 ]]; then
+        warn "lecture des Jetons impossible (HTTP ${status})."
+        return 1
+    fi
+
+    while IFS= read -r identifier; do
+        [[ -n "$identifier" ]] || continue
+        status="$(api_request DELETE "/api/tokens/${identifier}" "$revoke")"
+        case "$status" in
+            200|204)
+                log "Jeton existant « ${CLIENT_TOKEN_NAME} » révoqué"
+                ;;
+            *)
+                warn "révocation du Jeton ${identifier} impossible (HTTP ${status}) ; poursuite."
+                ;;
+        esac
+    done < <(json_token_ids "$listing" "$CLIENT_TOKEN_NAME")
+
+    write_json_client_token "$body" "$CLIENT_TOKEN_NAME"
+    status="$(api_request POST /api/tokens "$created" "$body")"
+    rm -f -- "$body"
+    if [[ "$status" != 201 ]]; then
+        warn "création du Jeton client refusée (HTTP ${status})."
+        return 1
+    fi
+
+    if ! secret="$(json_field "$created" secret 2>/dev/null)"; then
+        warn "réponse de création du Jeton sans secret."
+        return 1
+    fi
+    CLIENT_ACCESS_TOKEN="$secret"
+    return 0
+}
+
+# Écrit le fichier de couplage complet (URL + Jeton) : dossier 0700, fichier
+# 0600, remplacement atomique. Le Jeton n'est jamais affiché.
+write_client_coupling_with_token() {
+    local token="$1"
+    local dir file temporary
+    dir="$(client_config_dir)"
+    file="$dir/client.json"
+
+    mkdir -p -- "$dir"
+    chmod 0700 "$dir"
+    temporary="$(mktemp "$dir/.client.XXXXXX")"
+    {
+        printf '{\n  "server_url": '
+        json_encode_text "$CLIENT_SERVER_URL"
+        printf ',\n  "access_token": '
+        json_encode_text "$token"
+        printf '\n}\n'
+    } > "$temporary"
+    chmod 0600 "$temporary"
+    mv -- "$temporary" "$file"
+    log "fichier de couplage écrit (URL et Jeton) : $file"
+}
+
+client_connect_timeout_seconds() {
+    printf '%s\n' "${ATHENA_HEADLESS_CLIENT_TIMEOUT_SECONDS:-60}"
+}
+
+# Attend que la page locale du client annonce « connected ». Un échec n'est
+# pas fatal mais rend le parcours incomplet (code 3).
+wait_for_client_connected() {
+    local timeout deadline body
+    timeout="$(client_connect_timeout_seconds)"
+    deadline=$((SECONDS + timeout))
+    log "attente de ${CLIENT_PAGE_URL}/api/state en « connected » (${timeout} s)"
+
+    while (( SECONDS < deadline )); do
+        body="$(http_get "${CLIENT_PAGE_URL}/api/state" 2>/dev/null || true)"
+        if printf '%s' "$body" \
+            | grep -Eq '"connection"[[:space:]]*:[[:space:]]*"connected"'; then
+            log "client desktop connecté au Serveur"
+            return 0
+        fi
+        sleep 1
+    done
+
+    warn "le client n'a pas atteint « connected » en ${timeout} s. L'unité reste installée et redémarre ; vérifiez « systemctl --user status ${CLIENT_SERVICE_NAME} »."
+    return 1
+}
+
+# Installe le client et le couple d'office : Jeton stable, fichier complet,
+# démarrage dans la session graphique et attente de la connexion.
+headless_install_client() {
+    log "client desktop retenu : forge d'un Jeton stable « ${CLIENT_TOKEN_NAME} »"
+    install_client_launcher
+    check_microphone
+    write_client_unit
+    enable_client_unit
+    CLIENT_INSTALLED=1
+    CLIENT_STARTED=0
+
+    CLIENT_ACCESS_TOKEN=""
+    if ! forge_client_token; then
+        warn "le Jeton du client local n'a pas pu être forgé ; le client reste installé mais non couplé."
+        return 1
+    fi
+    if ! write_client_coupling_with_token "$CLIENT_ACCESS_TOKEN"; then
+        unset CLIENT_ACCESS_TOKEN
+        warn "le fichier de couplage du client n'a pas pu être écrit."
+        return 1
+    fi
+    unset CLIENT_ACCESS_TOKEN
+    CLIENT_TOKEN_WRITTEN=1
+
+    if ! has_graphical_session; then
+        log "aucune session graphique détectée : le client démarrera à la prochaine ouverture de session."
+        return 0
+    fi
+
+    log "session graphique détectée : démarrage de ${CLIENT_SERVICE_NAME}"
+    if ! systemctl --user restart "$CLIENT_SERVICE_NAME"; then
+        warn "démarrage de ${CLIENT_SERVICE_NAME} impossible ; il redémarrera à la prochaine ouverture de session."
+        return 1
+    fi
+    CLIENT_STARTED=1
+    wait_for_client_connected || return 1
+    return 0
+}
 
 run_headless_mode() {
-    die 2 "le mode --headless n'est pas encore disponible (ticket #222)."
+    log "mode --headless : Installation au terminal, sans navigateur."
+    require_curl_for_headless
+    require_terminal
+    prepare_headless_http
+
+    local session="${WORK_DIR}/session.json"
+    fetch_session "$session"
+
+    local setup_required auth_status gemini_status client_status complete
+    setup_required="$(json_field "$session" setup_required 2>/dev/null || printf 'false')"
+
+    auth_status=0
+    if [[ "$setup_required" == "true" ]]; then
+        headless_setup "$session" || auth_status=$?
+        if (( auth_status == 2 )); then
+            if headless_login "$session"; then
+                auth_status=0
+            else
+                auth_status=$?
+            fi
+        fi
+    else
+        headless_login "$session" || auth_status=$?
+    fi
+
+    if (( auth_status != 0 )); then
+        warn "l'Installation au terminal n'a pas pu s'authentifier ; le service reste sain."
+        return 3
+    fi
+
+    gemini_status=0
+    headless_submit_gemini "$session" || gemini_status=$?
+
+    client_status=0
+    if (( WANT_CLIENT == 1 )); then
+        headless_install_client || client_status=$?
+    fi
+
+    complete=0
+    if installation_complete; then
+        complete=1
+    fi
+
+    if (( gemini_status == 0 && client_status == 0 && complete == 1 )); then
+        log "Installation --headless complète."
+        return 0
+    fi
+
+    if (( complete == 0 )); then
+        warn "l'Installation reste incomplète : aucune clé Gemini utilisable n'est active."
+    fi
+    if (( client_status != 0 )); then
+        warn "le client desktop n'a pas pu être couplé ou démarré ; il reste installé."
+    fi
+    return 3
 }
+
+# --- Points d'extension du cycle de vie (#223) ----------------------------
 
 uninstall() {
     die 2 "la désinstallation (« --uninstall ») n'est pas encore implémentée (ticket #223). Rien n'a été modifié."
@@ -1401,10 +2049,6 @@ main() {
     # Le menu précède toute écriture privilégiée : il ne reste que des
     # pré-vérifications avant ce point.
     choose_installation
-
-    if [[ $OPT_HEADLESS -eq 1 ]]; then
-        log "mode --headless : le parcours guidé au terminal arrive avec #222 ; le Serveur est installé normalement."
-    fi
 
     # Un répertoire de travail sert aussi au lanceur réparé d'un re-run.
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/athena-install.XXXXXX")" \

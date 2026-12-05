@@ -300,9 +300,94 @@ automatisés ; les valeurs par défaut sont le contrat :
 | `ATHENA_CONSOLE_POLL_SECONDS` | `2` | intervalle entre deux lectures de `/api/session`. |
 
 Le mode `--headless` (tout au terminal, sans navigateur, clé maître affichée
-une fois et Jeton client forgé) arrive avec le ticket #222.
+une fois et Jeton client forgé) est décrit à la section suivante.
 
-## 4. Client desktop
+## 4. Installation `--headless`
+
+Avec `--headless`, aucune page n'est ouverte : toutes les étapes de
+l'Installation applicative se font au terminal. Le menu **Serveur seul /
+Serveur + client desktop** est posé avant, comme dans tout parcours, et reste
+la seule façon de choisir le client : il n'existe ni `--yes`, ni secret fourni
+par l'environnement.
+
+```sh
+./install.sh --headless --archive /chemin/athena-linux-x86_64.tar.gz
+```
+
+L'installateur est un vrai client de l'API de la Console. Il garde son Ticket
+dans un **cookie jar temporaire** (`0600`, dans son répertoire de travail,
+supprimé à la sortie), envoie `Origin: http://127.0.0.1:8767` sur chaque
+requête mutante, et passe les corps JSON par fichier (`--data-binary @fichier`)
+pour qu'aucun mot de passe ni clé n'apparaisse en argument de commande.
+
+### Instance neuve (`setup_required: true`)
+
+1. **Nom d'utilisateur** — demandé sur `/dev/tty`, redemandé s'il est vide.
+2. **Mot de passe** — la longueur minimale est lue dans `GET /api/session`
+   (`password_min_length`, `12` par défaut). La saisie est faite deux fois
+   avec `read -s` sur `/dev/tty` ; l'installateur boucle tant que le mot de
+   passe est trop court ou que les deux saisies diffèrent. Il n'est jamais
+   affiché ni journalisé.
+3. **Création du Compte** — `POST /api/setup`. Un `409 already_installed`
+   inattendu (un autre processus a revendiqué l'instance) bascule sur le
+   parcours de connexion ci-dessous au lieu d'échouer.
+4. **Clé maître** — si la réponse porte `master_key`, elle est affichée **une
+   seule fois** sur `/dev/tty`, puis l'installateur attend **Entrée** pour
+   confirmer qu'elle a été sauvegardée. Elle n'est jamais écrite dans le home,
+   dans un journal ni dans le récapitulatif : sa seule copie serveur est
+   `${STATE_DIR}/master.key`, à sauvegarder avec `settings.db`.
+5. **Clé Gemini (facultative)** — **Entrée** passe l'étape. Sinon la clé est
+   envoyée à `PUT /api/secrets/GEMINI_API_KEY` : le Serveur la valide par un
+   vrai appel `count_tokens` avant de l'enregistrer. Un `400` affiche un
+   message clair, ne bloque pas le reste du parcours, laisse l'Installation
+   incomplète et se traduit par le **code de sortie 3**.
+
+### Instance existante (`setup_required: false`)
+
+L'installateur demande le nom d'utilisateur et le mot de passe, puis
+`POST /api/login`, avec **au plus trois tentatives**. Un `401` affiche
+« identifiants incorrects (tentative n/3) » ; un `429` annonce le blocage
+temporaire et arrête les tentatives. Aucun `409 already_installed` n'est
+possible sur ce chemin : un Compte existe déjà.
+
+### Client desktop retenu (menu 2)
+
+Quand le client a été choisi, l'installateur :
+
+1. installe le lanceur, l'unité `systemd --user` et l'active (section 5) ;
+2. lit `GET /api/tokens`, révoque par `DELETE /api/tokens/{id}` un Jeton
+   existant nommé **`athena-local-client`**, puis crée un Jeton neuf avec
+   `POST /api/tokens` (`kind: "client"`) ;
+3. n'affiche **jamais** le secret : il écrit `~/.config/athena/client.json`
+   (dossier `0700`, fichier `0600`) avec `server_url` (`ws://127.0.0.1:8765`)
+   et `access_token`, par remplacement atomique ;
+4. s'il y a une session graphique, démarre `athena-client.service` et attend
+   `GET http://127.0.0.1:8768/api/state` avec `"connection": "connected"`
+   pendant **60 secondes** (`ATHENA_HEADLESS_CLIENT_TIMEOUT_SECONDS` réduit le
+   délai pour les tests). Un échec n'est pas fatal : l'unité reste installée et
+   redémarre, mais le parcours sort en **code 3** ;
+5. sans session graphique, l'unité reste installée et activée, avec le message
+   « elle démarrera à la prochaine ouverture de session ». Ce n'est pas un
+   échec.
+
+Un re-run en `--headless` sur une instance existante se connecte, révoque et
+reforge le Jeton stable, puis réécrit le fichier de couplage : le nom ne
+s'accumule pas, et un Jeton périmé est remplacé.
+
+### Codes de sortie
+
+| Code | Sens en `--headless` |
+| --- | --- |
+| `0` | Installation complète : Compte créé ou connexion réussie, `installation_complete` vrai (clé Gemini fournie ou déjà effective), client couplé s'il était retenu. |
+| `3` | Service sain mais Installation incomplète : clé Gemini refusée, passée ou absente, ou client non connecté. La Console et le récapitulatif indiquent quoi reprendre. |
+| `2` | Échec d'installation (archive, venv, unité, démarrage, `curl` absent). |
+| `1` | Pré-vérification refusée, avant toute écriture. |
+| `130` | Interruption Ctrl-C ; les services restent actifs. |
+
+Le parcours `--headless` ne passe jamais par le mode Console : aucun
+navigateur n'est ouvert et aucune attente de 30 minutes n'a lieu.
+
+## 5. Client desktop
 
 Le menu initial de `install.sh` propose **avant toute écriture** :
 
@@ -384,9 +469,9 @@ il ne contient que l'URL :
 ```
 
 Aucun Jeton : il se crée dans **Console → Réglages → Jetons d'accès**, puis se
-colle dans la page locale `http://127.0.0.1:8768/`. Le mode `--headless` (#222)
-écrira l'URL **et** le Jeton. Un fichier déjà présent est conservé par un re-run :
-l'installateur n'efface pas un Jeton déjà collé.
+colle dans la page locale `http://127.0.0.1:8768/`. En `--headless`, l'installateur
+écrit l'URL **et** le Jeton (section 4). Un fichier déjà présent est conservé par
+un re-run en mode Console : l'installateur n'efface pas un Jeton déjà collé.
 
 La page locale répond **même sans Jeton** et même si le Serveur est
 injoignable : elle affiche l'état du micro, de la Veille et de la connexion, et
@@ -450,12 +535,12 @@ micro réel, ni la Veille, ni le couplage audio. À faire une fois sur le poste
 - Un client sur une autre machine que le Serveur reste hors périmètre : l'URL
   par défaut est `ws://127.0.0.1:8765`.
 
-## 5. Cycle de vie
+## 6. Cycle de vie
 
 > À remplir par #223 : ré-run idempotent, mise à jour et bascule de `current`, `--uninstall`,
 > `--purge`, sauvegarde de l'état et de `master.key`, codes de sortie.
 
-## 6. Dépannage
+## 7. Dépannage
 
 Le service et ses journaux :
 
@@ -501,13 +586,14 @@ changer de version, relancer `install.sh --version <tag>` (la bascule de
 /opt/athena/current.tmp && sudo mv -Tf /opt/athena/current.tmp
 /opt/athena/current`, puis `sudo systemctl restart athena`.
 
-## 7. Harnais et matrice
+## 8. Harnais et matrice
 
 Le harnais `e2e/install/` installe l'archive réelle dans un conteneur systemd
 jetable, **Debian 13 ou Arch**, et vérifie le service, les ports loopback, les
-fichiers et le client. Les deux distributions passent les mêmes assertions ;
-un échec nomme sa distribution. La référence complète (scénarios, options,
-déclencheurs CI) est `e2e/install/README.md`.
+fichiers, le client et le mode `--headless` (clé Gemini refusée en code 3,
+Installation complète avec Jeton et client connecté). Les deux distributions
+passent les mêmes assertions ; un échec nomme sa distribution. La référence
+complète (scénarios, options, déclencheurs CI) est `e2e/install/README.md`.
 
 ```sh
 # Une distribution
@@ -525,4 +611,4 @@ par distribution (`debian`, `arch`, `fail-fast: false`) et téléverse le journa
 de la distribution en échec.
 
 Limite inchangée : aucun conteneur n'a de PipeWire ni de micro réel. La
-**checklist manuelle PipeWire** de la section 4 reste la preuve de ce chemin.
+**checklist manuelle PipeWire** de la section 5 reste la preuve de ce chemin.

@@ -242,8 +242,10 @@ Le **Déploiement local** (#217) est le chemin d'un poste personnel : une archiv
 autonome, un service systemd au boot, pas de Docker sur l'hôte. `install.sh` installe et
 active le Serveur depuis `athena-linux-x86_64.tar.gz`, propose le client desktop local et
 guide l'Installation dans la Console (mode par défaut : ouverture du navigateur, attente
-de `installation_complete`, page du client et rappel du Jeton) ; le mode `--headless` et
-le cycle de vie arrivent par les tickets #222 et #223.
+de `installation_complete`, page du client et rappel du Jeton) ; le mode `--headless`
+fait tout au terminal (setup ou login, clé maître affichée une fois, clé Gemini facultative,
+Jeton du client local forgé sans être affiché) sans jamais ouvrir de navigateur. Le cycle
+de vie arrive par le ticket #223.
 
 - Chemins : `/opt/athena/releases/<version>/` derrière `/opt/athena/current` (bascule
   atomique), `/opt/athena/models` partagé ; état `/var/lib/athena`, journaux
