@@ -34,18 +34,21 @@ publiées sans créer un second dépôt.
   de référence), le modèle d'embedding préchauffé, le build de la SPA, le protobuf généré
   dans le wheel `athena` et les dossiers de plugins.
 - **Rien à installer sur l'hôte pour Python** : ni `uv`, ni Node, ni `git`, ni compilateur.
-  Le seul paquet de distribution requis est la bibliothèque PortAudio (`libportaudio2` sur
-  Debian/Ubuntu, `portaudio` sur Arch). `uv` et Node restent des outils de construction en
-  CI.
-- **Installation hors ligne après téléchargement** : le venv se crée depuis l'interpréteur
-  embarqué et s'installe depuis le wheelhouse (`pip --no-index --find-links`). Le modèle est
-  lu depuis `HF_HOME`, avec `HF_HUB_OFFLINE=1` ; aucune requête vers PyPI ou Hugging Face.
+  Les paquets de distribution restent limités à ce que le runtime exige : PortAudio
+  (`libportaudio2` sur Debian/Ubuntu, `portaudio` sur Arch) pour PyAudio, `ca-certificates`
+  sur Debian/Ubuntu pour les appels TLS, et `tzdata` pour que le `TZ` détecté soit résolu.
+  `uv` et Node restent des outils de construction en CI.
+- **Aucune dépendance Python téléchargée à l'installation** : le venv se crée depuis
+  l'interpréteur embarqué et s'installe depuis le wheelhouse (`pip --no-index --find-links`).
+  Le modèle est lu depuis `HF_HOME`, avec `HF_HUB_OFFLINE=1` ; aucune requête vers PyPI ou
+  Hugging Face. Ce n'est pas « entièrement hors ligne » : les paquets de distribution
+  ci-dessus viennent du dépôt système et l'installateur y accède avant l'archive.
 - **Une seule commande** : `install.sh` détecte la distribution, vérifie systemd, les ports
   et l'espace disque, puis choisit Serveur seul ou Serveur + client desktop. Les invites
   passent par `/dev/tty` ; l'installateur refuse d'être lancé en root et escalade par `sudo`
   étape par étape.
 - **Release publique sur le même dépôt** : le tag `v*` construit l'archive, la vérifie dans
-  un conteneur propre, puis publie les trois assets avec le `GITHUB_TOKEN` du workflow. Aucun
+  un conteneur propre, puis publie les trois artefacts avec le `GITHUB_TOKEN` du workflow. Aucun
   secret de dépôt supplémentaire, aucun nouveau dépôt GitHub.
 - **Vérification de l'archive dans un conteneur propre** : Debian 13 minimal, sans
   compilateur, sans Node et sans git ; le venv s'installe, le Serveur démarre sur un état

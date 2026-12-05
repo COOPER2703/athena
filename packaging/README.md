@@ -27,7 +27,10 @@ Le script :
 
 1. construit la SPA (`node:24-bookworm-slim`) ;
 2. génère le protobuf, puis le wheel `athena` et tout le wheelhouse sur
-   `quay.io/pypa/manylinux_2_28_x86_64` (PyAudio compilé, CUDA retiré, torch CPU) ;
+   `quay.io/pypa/manylinux_2_28_x86_64` (CUDA retiré, torch CPU) ; PyAudio, compilé
+   depuis les sources, est réparé par `auditwheel repair` puis vérifié : le build
+   **échoue** si son wheel n'est pas tagué `manylinux_2_28_x86_64`, car il serait
+   alors ininstallable sur Debian 13 ou Ubuntu 24.04 ;
 3. installe CPython 3.12 autonome et le normalise en `python/bin/python3.12` ;
 4. préchauffe `all-MiniLM-L6-v2` dans `models/` depuis le wheelhouse, hors ligne ;
 5. assemble `athena/`, écrit `VERSION` et le `SHA256SUMS` interne, puis le tarball ;
@@ -74,7 +77,7 @@ sans dépendance Docker.
 ## Publier
 
 `.github/workflows/release.yml` construit, vérifie et publie sur un tag `v*`, ou à la demande
-(`workflow_dispatch` avec une version). Les noms d'assets sont fixes et le workflow n'utilise
+(`workflow_dispatch` avec une version). Les noms d'artefacts sont fixes et le workflow n'utilise
 que le `GITHUB_TOKEN` du dépôt (`contents: write`).
 
 ```sh

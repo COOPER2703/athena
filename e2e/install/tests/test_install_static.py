@@ -212,7 +212,124 @@ def test_detect_distro_refuses_an_unknown_distribution(tmp_path: Path) -> None:
     assert "distribution" in (result.stdout + result.stderr).lower()
 
 
-# --- 5. Version demandée --------------------------------------------------
+# --- 5. Préflight : disque et ports ---------------------------------------
+
+
+def test_check_disk_requires_three_gib_in_the_temporary_directory() -> None:
+    """L'archive est extraite dans TMPDIR : 3 Gio y sont exigés en plus."""
+    result = source_bash(
+        'fs_device() { printf "/dev/sda1\\n"; }\n'
+        'free_kib() { if [[ "$1" == "/tmp" ]]; then printf "%s\\n" $((2 * 1024 * 1024)); '
+        'else printf "%s\\n" $((10 * 1024 * 1024)); fi; }\n'
+        "TMPDIR=/tmp\n"
+        "check_disk",
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert "/tmp" in combined
+    assert "3 Gio" in combined
+    assert "temporaire" in combined.lower()
+
+
+def test_check_disk_refuses_a_missing_temporary_directory(tmp_path: Path) -> None:
+    missing = tmp_path / "absent"
+    result = source_bash(
+        "check_disk",
+        TMPDIR=str(missing),
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert str(missing) in combined
+    assert "temporaire" in combined.lower()
+
+
+def test_check_disk_accepts_enough_space_in_the_temporary_directory() -> None:
+    result = source_bash(
+        'fs_device() { printf "/dev/sda1\\n"; }\n'
+        'free_kib() { printf "%s\\n" $((10 * 1024 * 1024)); }\n'
+        "TMPDIR=/tmp\n"
+        "check_disk",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_check_disk_still_requires_two_gib_on_opt_and_var() -> None:
+    result = source_bash(
+        'fs_device() { if [[ "$1" == "/opt" ]]; then printf "/dev/sda1\\n"; '
+        'else printf "/dev/sdb1\\n"; fi; }\n'
+        'free_kib() { if [[ "$1" == "/opt" ]]; then printf "%s\\n" $((1 * 1024 * 1024)); '
+        'else printf "%s\\n" $((10 * 1024 * 1024)); fi; }\n'
+        "TMPDIR=/tmp\n"
+        "check_disk",
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert "/opt" in combined
+    assert "2 Gio" in combined
+
+
+def test_check_ports_accepts_server_ports_when_athena_is_active() -> None:
+    result = source_bash(
+        'ss() { printf "State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n"; '
+        'printf "LISTEN 0 128 127.0.0.1:8765 0.0.0.0:*\\n"; }\n'
+        'systemctl() { if [[ "$*" == *athena.service* ]]; then return 0; fi; return 1; }\n'
+        "check_ports",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_check_ports_refuses_8768_held_by_another_process_when_only_athena_is_active() -> (
+    None
+):
+    """8768 appartient au client : un service Serveur actif ne le réserve pas."""
+    result = source_bash(
+        'ss() { printf "State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n"; '
+        'printf "LISTEN 0 128 127.0.0.1:8768 0.0.0.0:*\\n"; }\n'
+        'systemctl() { if [[ "$*" == *athena.service* ]]; then return 0; fi; return 1; }\n'
+        "check_ports",
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "8768" in (result.stdout + result.stderr)
+
+
+def test_check_ports_accepts_8768_when_the_client_unit_is_active() -> None:
+    result = source_bash(
+        'ss() { printf "State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n"; '
+        'printf "LISTEN 0 128 127.0.0.1:8768 0.0.0.0:*\\n"; }\n'
+        "systemctl() { return 0; }\n"
+        "check_ports",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- 6. Version demandée --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    (
+        ("", "/releases/latest/download/athena-linux-x86_64.tar.gz"),
+        ("latest", "/releases/latest/download/athena-linux-x86_64.tar.gz"),
+        ("LATEST", "/releases/latest/download/athena-linux-x86_64.tar.gz"),
+        ("v0.2.0", "/releases/download/v0.2.0/athena-linux-x86_64.tar.gz"),
+    ),
+)
+def test_default_archive_url_treats_latest_as_no_version(
+    version: str, expected: str
+) -> None:
+    result = source_bash(
+        f'OPT_VERSION="{version}"\ndefault_archive_url',
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().endswith(expected)
 
 
 @pytest.mark.parametrize(
@@ -280,3 +397,35 @@ def test_env_contents_pins_a_timezone() -> None:
     ]
     assert timezone_lines, result.stdout
     assert timezone_lines[0] != "TZ="
+
+
+# --- 8. Contrat documentaire ----------------------------------------------
+
+
+def test_deployment_contract_documents_the_initial_curl_command() -> None:
+    doc = (REPO_ROOT / "docs" / "deploiement-local.md").read_text(encoding="utf-8")
+
+    assert "releases/latest/download/install.sh" in doc
+    assert "| bash" in doc
+    assert "| bash -s -- --version" in doc
+    assert "| bash -s -- --archive" in doc
+    assert "/dev/tty" in doc
+
+
+def test_deployment_contract_nuances_the_offline_claim_and_packages() -> None:
+    doc = (REPO_ROOT / "docs" / "deploiement-local.md").read_text(encoding="utf-8")
+
+    assert "entièrement hors ligne" in doc
+    assert "dépôt de la" in doc
+    assert "distribution" in doc
+    assert "ca-certificates" in doc
+    assert "tzdata" in doc
+    assert "portaudio" in doc.lower()
+
+
+def test_deployment_contract_documents_the_tmpdir_disk_requirement() -> None:
+    doc = (REPO_ROOT / "docs" / "deploiement-local.md").read_text(encoding="utf-8")
+
+    assert "3 Gio" in doc
+    assert "TMPDIR" in doc
+    assert "2 Gio" in doc

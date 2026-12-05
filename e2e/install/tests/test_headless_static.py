@@ -277,7 +277,43 @@ def test_gemini_refusal_makes_the_whole_headless_run_exit_three(
     assert "rc=3" in result.stdout
 
 
-# --- 5. Fichier de couplage avec Jeton -------------------------------------
+# --- 5. Corps JSON privés ---------------------------------------------------
+
+
+def test_json_request_writers_create_private_valid_bodies(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+
+    result = source_bash(
+        f'WORK_DIR="{work}"\n'
+        "trap - EXIT\n"
+        'write_json_credentials "$WORK_DIR/credentials.json" "alice" "correct-horse"\n'
+        'write_json_value "$WORK_DIR/value.json" "secret-value"\n'
+        'write_json_client_token "$WORK_DIR/token.json" "athena-local-client"\n'
+        'for file in credentials.json value.json token.json; do\n'
+        '    printf "%s %s\\n" "$(stat -c "%a" "$WORK_DIR/$file")" "$file"\n'
+        "done",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for line in result.stdout.splitlines():
+        mode, _name = line.split()
+        assert mode == "600", line
+
+    assert json.loads((work / "credentials.json").read_text(encoding="utf-8")) == {
+        "username": "alice",
+        "password": "correct-horse",
+    }
+    assert json.loads((work / "value.json").read_text(encoding="utf-8")) == {
+        "value": "secret-value"
+    }
+    assert json.loads((work / "token.json").read_text(encoding="utf-8")) == {
+        "name": "athena-local-client",
+        "kind": "client",
+    }
+
+
+# --- 6. Fichier de couplage avec Jeton -------------------------------------
 
 
 def test_client_coupling_with_token_is_private_and_never_printed(
@@ -353,6 +389,24 @@ def test_headless_harness_drives_the_real_prompts() -> None:
     assert "athena-e2e-invalid-key" in exp
     assert "assert_no_master_key_in_home" in runner
     assert "assert_token_not_persisted_in_logs" in runner
+
+
+def test_headless_login_harness_reuses_an_existing_instance() -> None:
+    exp = (REPO_ROOT / "e2e" / "install" / "expect" / "headless-login.exp").read_text(
+        encoding="utf-8"
+    )
+    runner = (REPO_ROOT / "e2e" / "install" / "run-in-container.sh").read_text(
+        encoding="utf-8"
+    )
+
+    assert "spawn bash /work/install.sh --archive $archive --headless" in exp
+    assert "Nom d'utilisateur : " in exp
+    assert "Mot de passe : " in exp
+    assert "Confirmez le mot de passe : " not in exp
+    assert "headless-login.exp" in runner
+    assert "run_headless_login_scenario" in runner
+    assert "connexion réussie" in runner
+    assert "already_installed" in runner
 
 
 # --- 7. Client HTTP : Origin, cookie jar, corps par fichier ----------------

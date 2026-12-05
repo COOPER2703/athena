@@ -21,7 +21,7 @@ Une archive par version, `athena-linux-x86_64.tar.gz`. Sa racine est un unique r
 
 ```
 athena/
-  install.sh       # script d'installation (aussi publié comme asset séparé)
+  install.sh       # script d'installation (aussi publié comme artefact séparé)
   VERSION          # version exacte passée au build ; jamais « latest »
   python/          # CPython 3.12 autonome (python-build-standalone)
                    #   python/bin/python3.12
@@ -32,11 +32,20 @@ athena/
   SHA256SUMS       # sommes des fichiers internes (pas du tarball)
 ```
 
-L'archive est **autonome** : après son téléchargement, l'installation ne contacte ni PyPI, ni
-Hugging Face, ni un dépôt Git. Elle ne demande sur l'hôte ni compilateur, ni Node, ni `git`,
-ni `uv`. Le seul paquet de distribution requis est la bibliothèque PortAudio
-(`libportaudio2` sur Debian/Ubuntu, `portaudio` sur Arch), parce que PyAudio charge
-`libportaudio` à l'exécution.
+L'archive est **autonome pour Python, la SPA et le modèle** : après son téléchargement,
+l'installation ne contacte ni PyPI, ni Hugging Face, ni un dépôt Git, et ne demande sur
+l'hôte ni compilateur, ni Node, ni `git`, ni `uv`. Elle n'est pas « entièrement hors ligne »
+pour autant : avant l'archive, l'installateur installe des paquets du **dépôt de la
+distribution**, ce qui exige un accès à ce dépôt (`apt-get update` sur Debian/Ubuntu) :
+
+- **PortAudio** (`libportaudio2` sur Debian/Ubuntu, `portaudio` sur Arch), parce que PyAudio
+  charge `libportaudio` à l'exécution ;
+- **`ca-certificates`** sur Debian/Ubuntu, pour que les appels TLS (Gemini, plugins) aient
+  une ancre de confiance ;
+- **`tzdata`**, pour que le fuseau détecté et écrit dans `TZ` soit réellement résolu.
+
+Sur Arch, `ca-certificates` fait partie de `base` ; `install_packages` y installe `portaudio`
+et `tzdata`.
 
 Trois points sont figés dans l'archive :
 
@@ -83,7 +92,8 @@ ne fige `latest` : `latest` est une convention d'URL de GitHub Releases, jamais 
 ### Publication
 
 Un tag `v*` déclenche `.github/workflows/release.yml` : construction, vérification, puis
-publication de trois assets à noms fixes sur le dépôt public qui héberge le code :
+publication de trois artefacts à noms fixes sur le dépôt public qui héberge le code
+(GitHub Releases appelle ces fichiers des *assets*) :
 
 ```
 releases/download/<tag>/athena-linux-x86_64.tar.gz
@@ -222,19 +232,38 @@ qu'en connaissance de cause.
 
 ### Premier démarrage
 
+La commande unique, telle que la publie le workflow de release (l'artefact
+`install.sh` accompagne l'archive) :
+
 ```sh
-# Une seule commande, depuis une archive vérifiée
-chmod +x install.sh
-./install.sh --archive /chemin/athena-linux-x86_64.tar.gz
-# ou une version publiée
-./install.sh --version v0.2.0
+curl -fsSL https://github.com/COOPER2703/athena/releases/latest/download/install.sh \
+  | bash
 ```
+
+Une version précise ou une archive locale :
+
+```sh
+# Version publiée
+curl -fsSL https://github.com/COOPER2703/athena/releases/latest/download/install.sh \
+  | bash -s -- --version v0.2.0
+
+# Archive déjà téléchargée et vérifiée
+curl -fsSL https://github.com/COOPER2703/athena/releases/latest/download/install.sh \
+  | bash -s -- --archive /chemin/athena-linux-x86_64.tar.gz
+```
+
+Le script peut aussi être téléchargé puis lancé directement (`chmod +x
+install.sh; ./install.sh …`). Dans tous les cas, les invites sont lues sur
+`/dev/tty` : le tube ne sert qu'à transporter le script, et l'installation
+reste interactive. Un `curl … | bash` ne peut pas vérifier sa propre intégrité
+(section 1) ; c'est l'archive qui est contrôlée par `SHA256SUMS`.
 
 Le script vérifie systemd, la distribution, le gestionnaire de paquets,
 l'architecture x86_64, les ports 8765 à 8768 et l'espace disque **avant toute
 écriture**, puis annonce chaque étape privilégiée. Il refuse d'être lancé en
 root : relancez-le en utilisateur normal, il escalade par `sudo` étape par
-étape.
+étape. Sans terminal de contrôle, le menu initial **refuse** au lieu de choisir
+un défaut.
 
 À la fin, le service est `active`, `/healthz` répond `200`, la SPA est servie
 et la Console attend sur `http://127.0.0.1:8767/`. Sans Compte, la Console
@@ -274,14 +303,16 @@ fois le service sain (`/healthz` répond `200`) et la SPA vérifiée, il :
 3. rend aussi la main sur une **Entrée** lue sur `/dev/tty` ;
 4. après **30 minutes**, annonce que l'Installation est incomplète (clé Gemini
    manquante), laisse le service actif et sort en **code 3** ;
-5. si le client desktop est installé, ouvre ensuite
-   `http://127.0.0.1:8768/` et rappelle qu'un Jeton se crée dans
-   **Console → Réglages → Jetons d'accès**, puis se colle dans la page locale ;
+5. **après l'attente seulement**, installe le client desktop s'il a été choisi
+   et n'est pas déjà présent — un re-run répare ainsi un client manquant sans
+   retarder l'ouverture de la Console — puis ouvre `http://127.0.0.1:8768/` et
+   rappelle qu'un Jeton se crée dans **Console → Réglages → Jetons d'accès**,
+   avant de se coller dans la page locale ;
 6. affiche le récapitulatif et sort en **code 0** (Installation complète ou
    explicitement passée).
 
 Une Installation déjà complète ne fait pas attendre : la Console est ouverte,
-puis le script enchaîne immédiatement sur la page du client et le
+puis le script enchaîne immédiatement sur le client retenu et le
 récapitulatif. Un re-run sur la même version traverse le même mode Console
 après le no-op serveur : ouvrir la Console n'installe ni ne modifie rien.
 
@@ -395,11 +426,12 @@ Le menu initial de `install.sh` propose **avant toute écriture** :
   2) Serveur + client desktop de cette machine
 ```
 
-La réponse est lue sur `/dev/tty`, validée, et vide vaut `1`. Sans terminal de
-contrôle (tube, CI), le défaut « Serveur seul » s'applique avec un avertissement
-explicite : le client ne s'installe jamais sans un choix. Le choix conditionne
-réellement ce qui est installé ; relancer l'installateur avec `2` ajoute ou
-répare le client sans réinstaller le Serveur.
+La réponse est lue sur `/dev/tty`, validée, et vide vaut `1`. Un mode non
+interactif est interdit en v1 : sans terminal de contrôle (tube, CI), le menu
+**refuse** (code 1, « aucune installation n'a été modifiée ») au lieu de choisir
+un défaut silencieux. Le client ne s'installe jamais sans un choix explicite.
+Le choix conditionne réellement ce qui est installé ; relancer l'installateur
+avec `2` ajoute ou répare le client sans réinstaller le Serveur.
 
 ### Unité `systemd --user` `athena-client.service`
 
@@ -426,9 +458,13 @@ du script et le template publié sont comparés par les tests). L'unité :
 en lecture-écriture pour le couplage :
 
 ```
-BindPaths=%h/.config/athena
-ReadWritePaths=%h/.config/athena
+BindPaths=-%h/.config/athena
+ReadWritePaths=-%h/.config/athena
 ```
+
+Le préfixe `-` rend le chemin optionnel : si `~/.config/athena` a été supprimé,
+l'unité démarre quand même et la page de couplage reste disponible (elle recrée
+le dossier à l'écriture).
 
 Le client n'a **pas** `PrivateDevices=yes` : il a besoin du micro et de
 PipeWire. Il tourne sous l'Utilisateur, jamais sous le Compte système `athena`
@@ -662,17 +698,21 @@ Une configuration invalide fait sortir le processus ; les bornes
 `sudo systemctl restart athena`.
 
 **Un port est déjà pris.** L'installeur refuse avant toute écriture si un
-processus autre que `athena` tient 8765 à 8768 :
+processus autre que le service propriétaire tient un port : `athena.service`
+pour 8765 à 8767, `athena-client.service` (gestionnaire `systemd --user`) pour
+8768. Un `athena` actif ne réserve donc pas 8768.
 
 ```sh
 sudo ss -ltnp | grep -E ':876[5-8]'
 ```
 
-Un re-run pendant que `athena` est actif est accepté (no-op).
+Un re-run pendant que les services concernés sont actifs est accepté (no-op).
 
-**Espace disque insuffisant.** Compter 2 Gio libres avant extraction.
-`df -h /opt /var` ; l'installation et l'état partagent souvent le même système
-de fichiers, il n'est alors vérifié qu'une fois.
+**Espace disque insuffisant.** L'installateur exige **3 Gio libres dans
+`TMPDIR`** (par défaut `/tmp`) : c'est là que l'archive est téléchargée et
+extraite. Il exige aussi **2 Gio libres sur `/opt` et `/var`** pour
+l'installation et l'état ; quand ces deux chemins partagent un système de
+fichiers, il n'est vérifié qu'une fois. `df -h /tmp /opt /var` montre les trois.
 
 **La SPA ne s'affiche pas.** Vérifier que `/opt/athena/current/web/dist/index.html`
 existe et que `ATHENA_CONSOLE_STATIC_DIR` pointe dessus, puis redémarrer.
@@ -694,11 +734,14 @@ changer de version, relancer `install.sh --version <tag>` (la bascule de
 Le harnais `e2e/install/` installe l'archive réelle dans un conteneur systemd
 jetable, **Debian 13 ou Arch**, et vérifie le service, les ports loopback, les
 fichiers, le client, le mode `--headless` (clé Gemini refusée en code 3,
-Installation complète avec Jeton et client connecté) et le cycle de vie
-(`--uninstall` qui conserve l'état, réinstallation sans nouvelle Installation,
-`--purge` refusée puis confirmée). Les deux distributions passent les mêmes
-assertions ; un échec nomme sa distribution. La référence complète (scénarios,
-options, déclencheurs CI) est `e2e/install/README.md`.
+Installation complète avec Jeton et client connecté), la connexion
+`--headless` sur une instance existante (jamais de nouveau setup), la mise à
+jour vers une seconde archive (bascule de `current`, ancienne version
+conservée, état intact) et le cycle de vie (`--uninstall` qui conserve l'état,
+réinstallation sans nouvelle Installation, `--purge` refusée puis confirmée).
+Les deux distributions passent les mêmes assertions ; un échec nomme sa
+distribution. La référence complète (scénarios, options, déclencheurs CI) est
+`e2e/install/README.md`.
 
 ```sh
 # Une distribution

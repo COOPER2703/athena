@@ -88,7 +88,9 @@ Avant toute écriture, dans le conteneur :
 - une **distribution inconnue** (`ID=fedora`) est refusée en sourçant
   `detect_distro` ;
 - un **disque insuffisant** est refusé dans un second conteneur dont `/opt` est
-  un tmpfs de 1 Mio (code 1).
+  un tmpfs de 1 Mio (code 1) ; les tests sourcés couvrent aussi le seuil de
+  3 Gio dans `TMPDIR` (l'archive y est extraite) et celui de 2 Gio sur
+  `/opt`/`/var`.
 
 Installation réelle, pilotée par `expect` en tant qu'utilisateur `tester`
 (sudo sans mot de passe) :
@@ -158,6 +160,26 @@ Mode `--headless` (#222), à la fin du même conteneur :
   Jeton n'apparaît dans aucune sortie persistée (journaux du harnais et
   `/var/log/athena`) ;
 - les ports 8765, 8766 et 8767 restent liés en loopback avec la clé effective.
+
+Connexion `--headless` sur l'instance existante, juste après :
+
+- `expect/headless-login.exp` relance `install.sh --headless` sur l'instance
+  déjà installée, choisit le menu `1`, saisit le nom et le mot de passe
+  existants ;
+- la sortie dit « connexion réussie », ne contient ni `already_installed` ni
+  clé maître, `setup_required` reste `false`, `installation_complete` reste
+  `true` et le script sort en **code 0** (la clé Gemini effective vient du
+  drop-in systemd).
+
+Mise à jour vers une seconde version, avant le cycle de vie :
+
+- le harnais extrait l'archive réelle, écrit `VERSION` avec un suffixe
+  `-next`, recompresse `athena/`, recalcule le `SHA256SUMS` interne et le
+  `SHA256SUMS` voisin, puis lance
+  `install.sh --archive /work/update/archive.tar.gz` ;
+- le service reste `active`, `/healthz` répond, `setup_required` vaut `false`
+  (l'état est intact), `readlink /opt/athena/current` pointe la nouvelle
+  version et l'ancien répertoire `releases/<version>` subsiste.
 
 Cycle de vie (#223), après le test de redémarrage du conteneur :
 

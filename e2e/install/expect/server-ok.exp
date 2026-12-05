@@ -40,7 +40,7 @@ expect {
     }
     eof {}
     timeout {
-        puts stderr "ECHEC : install.sh n'a pas terminé dans le délai imparti."
+        puts stderr "ÉCHEC : install.sh n'a pas terminé dans le délai imparti."
         exit 1
     }
 }
@@ -49,7 +49,7 @@ set result [wait]
 set code [lindex $result 3]
 
 if {$code != 0} {
-    puts stderr "ECHEC : install.sh a rendu le code $code."
+    puts stderr "ÉCHEC : install.sh a rendu le code $code."
     exit $code
 }
 

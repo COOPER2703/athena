@@ -299,6 +299,21 @@ def test_switch_current_points_to_the_new_release_and_keeps_the_old(
     assert old.is_dir(), "l'ancienne version doit être conservée"
 
 
+def test_update_harness_builds_a_second_archive_and_switches_current() -> None:
+    runner = (REPO_ROOT / "e2e" / "install" / "run-in-container.sh").read_text(
+        encoding="utf-8"
+    )
+
+    assert "run_update_scenario" in runner
+    assert "make_next_archive" in runner
+    assert "-next" in runner
+    assert "SHA256SUMS" in runner
+    # La version de l'archive fait foi, et l'ancienne reste dans releases/.
+    assert "/opt/athena/releases/" in runner
+    assert "readlink -f /opt/athena/current" in runner
+    assert "assert_setup_required_false" in runner
+
+
 def test_install_release_keeps_or_restores_an_existing_version() -> None:
     """Une version déjà installée est mise de côté, jamais supprimée d'emblée."""
     text = INSTALL_SH.read_text(encoding="utf-8")
@@ -307,8 +322,11 @@ def test_install_release_keeps_or_restores_an_existing_version() -> None:
     assert 'local backup="${RELEASES_DIR}/.previous-${RELEASE_VERSION}-$$"' in section
     assert 'mv -- "$target" "$backup"' in section
     assert "had_previous=1" in section
-    # En cas d'échec du venv ou du wheelhouse, l'ancienne version revient.
-    assert 'sudo mv -- "$backup" "$target"' in section
+    # En cas d'échec du venv ou du wheelhouse, l'ancienne version revient. Le
+    # secours reste une étape privilégiée annoncée, jamais un sudo muet.
+    assert 'privileged_soft "restauration de la version précédente' in section
+    assert 'mv -- "$backup" "$target"' in section
+    assert 'privileged_soft "retrait du répertoire incomplet' in section
     assert 'privileged "publication du répertoire de version' not in section
 
 

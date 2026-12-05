@@ -265,11 +265,12 @@ modifier).
 - **Aucune modification de `server/`, `client/`, `protocol/` ni `web/src/`** n'est
   attendue : le travail est packaging, unités, script, documentation et tests.
 - `make install-check` fait les contrôles légers (Bash, Python, pytest statique,
-  shellcheck) ; `make install-e2e` lance le harnais Debian en conteneur systemd, qui
-  **exige une archive réelle** (`--archive`, sinon `dist/…`). Voir `e2e/install/README.md`.
+  shellcheck) ; `make install-e2e` lance le harnais Debian et Arch en conteneur systemd,
+  qui **exige une archive réelle** (`--archive`, sinon `dist/…`). Voir `e2e/install/README.md`.
 
 Contrat complet, variables et dépannage : `docs/deploiement-local.md` ; décisions :
-ADR-0028 (artefact et déploiement natif) et ADR-0029 (Compte système et sandbox).
+ADR-0028 (artefact et déploiement natif), ADR-0029 (Compte système et sandbox) et
+ADR-0030 (Capacités client).
 
 ### Pages Notion
 
