@@ -263,10 +263,44 @@ sudo systemctl start athena
 Sauvegardez aussi `/etc/athena/athena.env` si vous l'avez personnalisé. Les
 journaux (`/var/log/athena`) ne sont pas nécessaires à une restauration.
 
-## 3. Modes d'Installation
+## 3. Mode Console (défaut)
 
-> À remplir par #221 (mode Console) et #222 (`--headless`) : parcours navigateur, parcours
-> terminal, clé maître affichée une fois, clé Gemini facultative, forge du Jeton client.
+Sans `--headless`, `install.sh` guide l'Installation dans le navigateur. Une
+fois le service sain (`/healthz` répond `200`) et la SPA vérifiée, il :
+
+1. ouvre la Console sur `http://localhost:8767/` via `xdg-open`, sinon
+   `$BROWSER`, sinon affiche l'URL — l'ouverture ne bloque jamais le script ;
+2. interroge `GET /api/session` toutes les 2 s jusqu'à
+   `installation_complete: true` ;
+3. rend aussi la main sur une **Entrée** lue sur `/dev/tty` ;
+4. après **30 minutes**, annonce que l'Installation est incomplète (clé Gemini
+   manquante), laisse le service actif et sort en **code 3** ;
+5. si le client desktop est installé, ouvre ensuite
+   `http://127.0.0.1:8768/` et rappelle qu'un Jeton se crée dans
+   **Console → Réglages → Jetons d'accès**, puis se colle dans la page locale ;
+6. affiche le récapitulatif et sort en **code 0** (Installation complète ou
+   explicitement passée).
+
+Une Installation déjà complète ne fait pas attendre : la Console est ouverte,
+puis le script enchaîne immédiatement sur la page du client et le
+récapitulatif. Un re-run sur la même version traverse le même mode Console
+après le no-op serveur : ouvrir la Console n'installe ni ne modifie rien.
+
+`Ctrl-C` à tout moment — y compris pendant l'attente de santé ou l'attente de
+l'Installation — annonce que les services déjà installés **restent actifs** et
+sort en **code 130**. Rien n'est désinstallé ; relancer l'installateur reprend
+là où l'état du système en est.
+
+Deux variables d'environnement réduisent les durées pour les tests
+automatisés ; les valeurs par défaut sont le contrat :
+
+| Variable | Défaut | Effet |
+| --- | --- | --- |
+| `ATHENA_CONSOLE_TIMEOUT_SECONDS` | `1800` | délai maximal d'attente de `installation_complete`. |
+| `ATHENA_CONSOLE_POLL_SECONDS` | `2` | intervalle entre deux lectures de `/api/session`. |
+
+Le mode `--headless` (tout au terminal, sans navigateur, clé maître affichée
+une fois et Jeton client forgé) arrive avec le ticket #222.
 
 ## 4. Client desktop
 

@@ -20,9 +20,11 @@ readonly ARCHIVE="/work/archive.tar.gz"
 readonly INSTALL="/work/install.sh"
 readonly EXPECT_SCRIPT="/work/expect/server-ok.exp"
 readonly CLIENT_EXPECT_SCRIPT="/work/expect/client.exp"
+readonly CONSOLE_EXPECT_SCRIPT="/work/expect/console.exp"
 readonly LOG="/tmp/install.log"
 readonly CLIENT_LOG="/tmp/client.log"
 readonly CLIENT_LOG_NOGUI="/tmp/client-nogui.log"
+readonly CONSOLE_LOG="/tmp/console.log"
 
 fail() {
     printf 'ECHEC : %s\n' "$*" >&2
@@ -253,6 +255,7 @@ $(as_tester journalctl --user -u athena-client -n 40 --no-pager 2>&1 || true)"
 [[ -f "$ARCHIVE" ]] || fail "archive absente : $ARCHIVE (lancez run.py --archive …)."
 [[ -f "$EXPECT_SCRIPT" ]] || fail "script expect absent : $EXPECT_SCRIPT."
 [[ -f "$CLIENT_EXPECT_SCRIPT" ]] || fail "script expect absent : $CLIENT_EXPECT_SCRIPT."
+[[ -f "$CONSOLE_EXPECT_SCRIPT" ]] || fail "script expect absent : $CONSOLE_EXPECT_SCRIPT."
 
 log "préparation de /work"
 mkdir -p /work
@@ -265,13 +268,17 @@ tar -xzf "$ARCHIVE" -C /work athena/install.sh
 install -m 0755 /work/athena/install.sh "$INSTALL"
 rm -rf /work/athena
 
-# Faux navigateur : trace les URL ouvertes (utile à partir de #221).
+# Faux navigateur : trace les URL ouvertes par le mode Console (#221).
+# Le fichier est lisible et inscriptible par tester, puisque install.sh tourne
+# sous son compte et expect y copie une preuve.
 cat >/usr/local/bin/xdg-open <<'EOF'
 #!/bin/sh
 printf '%s\n' "$1" >>/tmp/opened-urls
 EOF
 chmod 0755 /usr/local/bin/xdg-open
 : >/tmp/opened-urls
+chmod 0666 /tmp/opened-urls
+rm -f /tmp/console-waiting /tmp/opened-urls.early
 
 # --- Refus avant toute écriture ------------------------------------------
 
@@ -348,17 +355,70 @@ curl -fsS --max-time 10 -X POST \
     || fail "POST /api/setup a échoué."
 assert_setup_required_false
 
-log "ouverture des surfaces avec une clé Gemini factice (drop-in systemd)"
-install -d -m 0755 /etc/systemd/system/athena.service.d
-cat >/etc/systemd/system/athena.service.d/e2e.conf <<'EOF'
+# --- Mode Console guidé (#221) -------------------------------------------
+
+# Complète l'Installation par l'API du harnais : le Compte existe déjà, on
+# ajoute une clé Gemini factice par drop-in systemd (le vrai validateur n'est
+# pas sollicité sans Session) puis on redémarre. Attend que console.exp ait
+# constaté l'attente, pour prouver que la boucle détecte la complétion seule.
+complete_installation_in_background() {
+    local attempt
+    for attempt in $(seq 1 120); do
+        [[ -e /tmp/console-waiting ]] && break
+        sleep 1
+    done
+    [[ -e /tmp/console-waiting ]] || {
+        printf 'ECHEC : console.exp n a pas signalé l attente.\n' >&2
+        return 1
+    }
+
+    install -d -m 0755 /etc/systemd/system/athena.service.d
+    cat >/etc/systemd/system/athena.service.d/e2e.conf <<'EOF'
 [Service]
 # Clé factice : elle ouvre le transport et le Webhook sans appel réseau.
 # Le validateur réel n'est pas sollicité tant qu'aucune Session ne démarre.
 Environment=GEMINI_API_KEY=athena-e2e-not-a-real-key
 EOF
-systemctl daemon-reload
-systemctl restart athena
+    systemctl daemon-reload
+    systemctl restart athena
+}
+
+log "scénario Console : ouverture immédiate puis complétion par l'API"
+: >/tmp/opened-urls
+rm -f /tmp/console-waiting /tmp/opened-urls.early "$CONSOLE_LOG"
+complete_installation_in_background &
+complete_pid=$!
+
+if ! runuser -u tester -- expect -f "$CONSOLE_EXPECT_SCRIPT" "$ARCHIVE" "$CONSOLE_LOG"; then
+    kill "$complete_pid" 2>/dev/null || true
+    wait "$complete_pid" 2>/dev/null || true
+    fail "le scénario Console guidé a échoué."
+fi
+wait "$complete_pid" || fail "la complétion de l'Installation par l'API a échoué."
+
+[[ -f /tmp/opened-urls.early ]] \
+    || fail "la Console n'était pas ouverte avant l'attente de l'Installation."
+grep -Eq 'http://(localhost|127\.0\.0\.1):8767/' /tmp/opened-urls.early \
+    || fail "la Console n'a pas été ouverte dès que le service a été sain : $(cat /tmp/opened-urls.early)"
+grep -q "attente de la fin de l'Installation" "$CONSOLE_LOG" \
+    || fail "le mode Console n'a pas attendu la fin de l'Installation."
+grep -q "rien à réinstaller" "$CONSOLE_LOG" \
+    || fail "le scénario Console devait traverser le no-op serveur (même version)."
+grep -q "Installation complète" "$CONSOLE_LOG" \
+    || fail "le mode Console n'a pas détecté la fin de l'Installation."
+if grep -q "Entrée reçue" "$CONSOLE_LOG"; then
+    fail "le scénario Console ne devait pas dépendre d'une Entrée."
+fi
+grep -Eq 'http://(localhost|127\.0\.0\.1):8768/' /tmp/opened-urls \
+    || fail "la page du client n'a pas été ouverte après l'Installation : $(cat /tmp/opened-urls)"
+grep -q "Réglages → Jetons d'accès" "$CONSOLE_LOG" \
+    || fail "le rappel « Réglages → Jetons d'accès » est absent."
+grep -q "collez-le" "$CONSOLE_LOG" \
+    || fail "le rappel de collage du Jeton est absent."
+
+assert_active
 assert_health
+assert_setup_required_false
 assert_loopback
 
 # --- Second passage : idempotence sans perte de données -----------------
@@ -384,4 +444,4 @@ distro_id="inconnue"
 if [[ -r /etc/os-release ]]; then
     distro_id="$(. /etc/os-release && printf '%s' "${ID:-inconnue}")"
 fi
-log "OK : installation ${distro_id}, refus, loopback, Compte, idempotence et client vérifiés"
+log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence et client vérifiés"

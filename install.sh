@@ -10,9 +10,11 @@
 # démarre. Le client retenu est installé sous l'Utilisateur, dans une unité
 # `systemd --user` sandboxée, avec un fichier de couplage privé.
 #
-# Les modes Console (#221) et headless (#222) et le cycle de vie (#223) ne sont
-# pas encore implémentés : les points d'extension existent plus bas et répondent
-# par un message « à venir ». La collecte de l'archive, la somme SHA-256,
+# Le mode Console guidé (#221) est le mode par défaut : après un démarrage sain,
+# il ouvre la Console, attend la fin de l'Installation (Entrée ou 30 minutes au
+# plus) puis ouvre la page du client et rappelle où créer un Jeton. Le mode
+# `--headless` (#222) et le cycle de vie (#223) restent à livrer : leurs points
+# d'extension existent plus bas. La collecte de l'archive, la somme SHA-256,
 # l'extraction et la lecture de `VERSION` viennent du squelette #218 et restent
 # utilisables.
 #
@@ -55,6 +57,10 @@ readonly SYSTEM_USER="athena"
 readonly SYSTEM_GROUP="athena"
 readonly SERVICE_NAME="athena.service"
 readonly CONSOLE_URL="http://127.0.0.1:8767"
+# URL ouverte dans le navigateur : le contrat du mode Console nomme « localhost »,
+# que le navigateur résout vers la boucle locale (le serveur, lui, est joint par
+# 127.0.0.1 pour les contrôles de santé).
+readonly CONSOLE_BROWSER_URL="http://localhost:8767"
 readonly CLIENT_SERVICE_NAME="athena-client.service"
 readonly CLIENT_PAGE_URL="http://127.0.0.1:8768"
 readonly CLIENT_SERVER_URL="ws://127.0.0.1:8765"
@@ -106,6 +112,10 @@ Usage : install.sh [options]
 Déploiement local d'Athena (Linux x86_64, systemd).
 Installe et active le Serveur ; la Console répond ensuite sur
 http://127.0.0.1:8767 et le service démarre au boot.
+
+Par défaut, le mode Console ouvre http://localhost:8767 dès que le service est
+sain, attend la fin de l'Installation (Entrée ou 30 minutes au plus), puis
+ouvre la page du client s'il est installé et rappelle où créer un Jeton.
 
 Options :
   --headless             Tout faire dans le terminal, sans navigateur (à venir).
@@ -929,6 +939,22 @@ install_server() {
     enable_and_start_service
 }
 
+# Tronc commun du parcours normal et des no-op : santé, SPA, client éventuel,
+# puis le mode choisi. Le mode Console est le défaut (#221) ; `--headless`
+# garde le comportement d'attente de #222 (parcours terminal à venir).
+finish_installation() {
+    wait_for_health
+    verify_spa
+    if [[ "$WANT_CLIENT" -eq 1 ]]; then
+        install_client
+    fi
+    if [[ $OPT_HEADLESS -eq 1 ]]; then
+        print_summary
+    else
+        run_console_mode
+    fi
+}
+
 # --- Client desktop (#220) ------------------------------------------------
 
 client_config_dir() {
@@ -1087,11 +1113,118 @@ install_client() {
     fi
 }
 
-# --- Points d'extension des tickets suivants (#221 à #223) ----------------
+# --- Mode Console guidé (#221) --------------------------------------------
+
+# Durées du mode Console. Les variables d'environnement existent pour que le
+# harnais puisse exercer la boucle sans attendre trente minutes ; les valeurs
+# par défaut sont le contrat : sondage toutes les 2 s, 30 min au plus.
+console_timeout_seconds() {
+    printf '%s\n' "${ATHENA_CONSOLE_TIMEOUT_SECONDS:-1800}"
+}
+
+console_poll_seconds() {
+    printf '%s\n' "${ATHENA_CONSOLE_POLL_SECONDS:-2}"
+}
+
+# Ouvre une URL sans bloquer le script : xdg-open, puis $BROWSER, puis un
+# simple message. Rend 1 quand aucun navigateur n'est disponible, pour que
+# l'appelant puisse continuer quand même.
+open_url() {
+    local url="$1"
+    if command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$url" >/dev/null 2>&1 &
+        disown 2>/dev/null || true
+        log "navigateur : $url (xdg-open)"
+        return 0
+    fi
+    if [[ -n "${BROWSER:-}" ]]; then
+        # shellcheck disable=SC2086 # $BROWSER peut porter « programme --option ».
+        $BROWSER "$url" >/dev/null 2>&1 &
+        disown 2>/dev/null || true
+        log "navigateur : $url (\$BROWSER)"
+        return 0
+    fi
+    log "ouvrez cette adresse dans votre navigateur : $url"
+    return 1
+}
+
+# Vrai si l'Installation applicative est complète (Compte + clé Gemini
+# utilisable), d'après la route publique /api/session.
+installation_complete() {
+    local body
+    body="$(http_get "${CONSOLE_URL}/api/session" 2>/dev/null || true)"
+    printf '%s' "$body" | tr -d '\r\n' \
+        | grep -Eq '"installation_complete"[[:space:]]*:[[:space:]]*true'
+}
+
+tty_available() {
+    ( exec </dev/tty ) 2>/dev/null
+}
+
+# Lit une ligne sur /dev/tty sans bloquer plus longtemps que le pas de
+# sondage. Rend 0 dès qu'Entrée (ou n'importe quelle ligne) est reçue.
+console_enter_pressed() {
+    local poll="${1:-$(console_poll_seconds)}"
+    IFS= read -r -t "$poll" _ < /dev/tty
+}
+
+# Attend la fin de l'Installation : complète, Entrée sur /dev/tty, ou délai
+# maximal. Rend 0 (complète ou passée explicitement) ou 3 (délai expiré).
+wait_for_installation() {
+    local timeout poll deadline minutes
+    timeout="$(console_timeout_seconds)"
+    poll="$(console_poll_seconds)"
+    deadline=$((SECONDS + timeout))
+    minutes=$((timeout / 60))
+    if (( minutes < 1 )); then
+        minutes=1
+    fi
+
+    if installation_complete; then
+        log "Installation déjà complète : aucune attente."
+        return 0
+    fi
+
+    log "attente de la fin de l'Installation (${minutes} min au plus) : terminez-la dans la Console, ou appuyez sur Entrée pour continuer sans attendre."
+
+    while true; do
+        if installation_complete; then
+            log "Installation complète : la Console et la Conversation sont prêtes."
+            return 0
+        fi
+        if (( SECONDS >= deadline )); then
+            warn "l'Installation est incomplète après ${minutes} min : la clé Gemini manque sans doute. Le service reste actif."
+            return 3
+        fi
+        if tty_available; then
+            if console_enter_pressed "$poll"; then
+                log "Entrée reçue : on continue sans attendre la fin de l'Installation."
+                return 0
+            fi
+        else
+            sleep "$poll"
+        fi
+    done
+}
 
 run_console_mode() {
-    die 2 "le mode Console guidé n'est pas encore disponible (ticket #221)."
+    log "mode Console : la Console s'ouvre sur ${CONSOLE_BROWSER_URL}/"
+    open_url "${CONSOLE_BROWSER_URL}/" || true
+
+    if ! wait_for_installation; then
+        die 3 "l'Installation n'est pas complète. Le service reste actif : reprenez l'Installation dans la Console ${CONSOLE_URL}/."
+    fi
+
+    if [[ "$CLIENT_INSTALLED" -eq 1 ]]; then
+        open_url "${CLIENT_PAGE_URL}/" || true
+        log "client desktop : ouvrez ${CLIENT_PAGE_URL}/ pour coupler le micro."
+        log "créez un Jeton dans Console → Réglages → Jetons d'accès, puis collez-le dans la page du client."
+    fi
+
+    print_summary
 }
+
+# --- Points d'extension des tickets suivants (#222 à #223) ----------------
 
 run_headless_mode() {
     die 2 "le mode --headless n'est pas encore disponible (ticket #222)."
@@ -1286,12 +1419,7 @@ main() {
         && service_active; then
         RELEASE_VERSION="$current"
         log "version $RELEASE_VERSION déjà installée et active : rien à réinstaller"
-        wait_for_health
-        verify_spa
-        if [[ "$WANT_CLIENT" -eq 1 ]]; then
-            install_client
-        fi
-        print_summary
+        finish_installation
         exit 0
     fi
 
@@ -1311,12 +1439,7 @@ main() {
     current="$(current_version)"
     if [[ -n "$current" && "$current" == "$RELEASE_VERSION" ]] && service_active; then
         log "version $RELEASE_VERSION déjà installée et active : rien à réinstaller"
-        wait_for_health
-        verify_spa
-        if [[ "$WANT_CLIENT" -eq 1 ]]; then
-            install_client
-        fi
-        print_summary
+        finish_installation
         exit 0
     fi
 
@@ -1324,12 +1447,7 @@ main() {
     read_version
 
     install_server
-    wait_for_health
-    verify_spa
-    if [[ "$WANT_CLIENT" -eq 1 ]]; then
-        install_client
-    fi
-    print_summary
+    finish_installation
 }
 
 # Guard de sourcing. `curl … | bash` laisse BASH_SOURCE[0] vide : sous

@@ -35,6 +35,12 @@ expect {
         send "2\r"
         exp_continue
     }
+    # Si l'Installation n'est pas encore complète, le mode Console (#221)
+    # attend. Entrée rend la main, comme le ferait un utilisateur pressé.
+    -re {attente de la fin de l'Installation} {
+        send "\r"
+        exp_continue
+    }
     eof {}
     timeout {
         puts stderr "ECHEC : install.sh n'a pas terminé dans le délai imparti."

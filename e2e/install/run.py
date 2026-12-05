@@ -229,7 +229,8 @@ def copy_harness(distro: Distro, archive: Path) -> None:
 
 def run_main_scenario(distro: Distro) -> None:
     log(
-        "scénarios : refus, installation, loopback, Compte, seconde passe, client",
+        "scénarios : refus, installation, loopback, Compte, mode Console, "
+        "seconde passe, client",
         distro,
     )
     docker("exec", distro.container, "bash", "/work/run-in-container.sh")

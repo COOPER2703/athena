@@ -1,0 +1,68 @@
+#!/usr/bin/expect -f
+#
+# Scénario du mode Console guidé (#221), sur le parcours par défaut (sans
+# `--headless`). Il choisit « 2) Serveur + client desktop » puis laisse le
+# script attendre la fin de l'Installation : c'est le harnais qui la complète
+# par l'API (drop-in GEMINI_API_KEY factice + redémarrage) une fois que la
+# Console a été ouverte. Aucune Entrée n'est envoyée pendant l'attente, pour
+# prouver que la détection de complétion fonctionne seule.
+#
+# Usage : console.exp <archive.tar.gz> [log]
+# Sortie : 0 si install.sh rend 0, sinon son code (ou 1 sur délai).
+
+set timeout 1800
+
+if {[llength $argv] < 1} {
+    puts stderr "usage : console.exp <archive.tar.gz> \[log\]"
+    exit 2
+}
+
+set archive [lindex $argv 0]
+if {[llength $argv] >= 2} {
+    set logfile [lindex $argv 1]
+} else {
+    set logfile ""
+}
+if {$logfile ne ""} {
+    log_file -a $logfile
+}
+
+spawn bash /work/install.sh --archive $archive
+
+expect {
+    -re {Choix \[1\] : } {
+        send "2\r"
+        exp_continue
+    }
+    -re {attente de la fin de l'Installation} {
+        # L'Installation n'est pas complète et le script attend. L'ouverture du
+        # navigateur est asynchrone : on laisse au faux xdg-open le temps
+        # d'écrire l'URL, puis on marque le moment (le harnais complète alors
+        # l'Installation) et on garde la preuve que la Console était ouverte.
+        set attempts 0
+        while {$attempts < 50} {
+            if {[file exists /tmp/opened-urls] && [file size /tmp/opened-urls] > 0} {
+                break
+            }
+            after 100
+            incr attempts
+        }
+        exec sh -c {touch /tmp/console-waiting; cp /tmp/opened-urls /tmp/opened-urls.early}
+        exp_continue
+    }
+    eof {}
+    timeout {
+        puts stderr "ECHEC : install.sh n'a pas terminé dans le délai imparti."
+        exit 1
+    }
+}
+
+set result [wait]
+set code [lindex $result 3]
+
+if {$code != 0} {
+    puts stderr "ECHEC : install.sh a rendu le code $code."
+    exit $code
+}
+
+exit 0
