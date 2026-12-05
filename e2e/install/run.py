@@ -285,11 +285,13 @@ def assert_service_after_boot(distro: Distro) -> None:
     docker("restart", distro.container)
     # Arch peut rester `starting` plus longtemps que Debian après le reboot :
     # l'important est que PID 1 réponde, puis qu'Athena soit sain.
-    wait_systemd(distro, allow_starting=True)
+    wait_systemd(distro, timeout=300, allow_starting=True)
 
     # Le service peut être `active` avant d'avoir lié ses ports : on attend
     # qu'il réponde réellement, comme le fait le harnais en cours d'installation.
-    deadline = time.monotonic() + 120
+    # Arch sous CI met parfois près de deux minutes à démarrer Athena après le
+    # reboot : 5 minutes couvrent le boot lent sans masquer un vrai échec.
+    deadline = time.monotonic() + 300
     active = ""
     last_health = ""
     while time.monotonic() < deadline:
