@@ -10,7 +10,9 @@
 #     second passage idempotent sans perte de données ;
 #   * client desktop (#220) : menu 2, fichier 0600/0700 sans Jeton, unité
 #     `systemd --user` activée, page `/api/state`, puis scénario sans session
-#     graphique (unité non démarrée).
+#     graphique (unité non démarrée) ;
+#   * mode --headless (#222) : instance neuve, clé Gemini invalide (code 3),
+#     puis clé effective par drop-in, Jeton forgé, client connecté.
 #
 # Le redémarrage du conteneur (boot) est piloté par run.py.
 
@@ -21,10 +23,13 @@ readonly INSTALL="/work/install.sh"
 readonly EXPECT_SCRIPT="/work/expect/server-ok.exp"
 readonly CLIENT_EXPECT_SCRIPT="/work/expect/client.exp"
 readonly CONSOLE_EXPECT_SCRIPT="/work/expect/console.exp"
+readonly HEADLESS_EXPECT_SCRIPT="/work/expect/headless.exp"
 readonly LOG="/tmp/install.log"
 readonly CLIENT_LOG="/tmp/client.log"
 readonly CLIENT_LOG_NOGUI="/tmp/client-nogui.log"
 readonly CONSOLE_LOG="/tmp/console.log"
+readonly HEADLESS_LOG="/tmp/headless-invalid.log"
+readonly HEADLESS_LOG_COMPLETE="/tmp/headless-complete.log"
 
 fail() {
     printf 'ECHEC : %s\n' "$*" >&2
@@ -141,6 +146,24 @@ assert_setup_required_false() {
     fi
 }
 
+assert_setup_required_true() {
+    local session
+    session="$(curl -fsS --max-time 5 "http://127.0.0.1:8767/api/session")"
+    if ! grep -Eq '"setup_required"[[:space:]]*:[[:space:]]*true' <<<"$session"; then
+        fail "setup_required devrait être true sur une instance neuve : $session"
+    fi
+}
+
+assert_session_flag() {
+    local flag="$1"
+    local expected="$2"
+    local session
+    session="$(curl -fsS --max-time 5 "http://127.0.0.1:8767/api/session")"
+    if ! grep -Eq "\"${flag}\"[[:space:]]*:[[:space:]]*${expected}" <<<"$session"; then
+        fail "${flag} devrait valoir ${expected} : $session"
+    fi
+}
+
 # --- Client desktop (#220) ------------------------------------------------
 
 # Environnement commun au gestionnaire systemd --user de `tester`. Le home est
@@ -250,12 +273,150 @@ $(as_tester journalctl --user -u athena-client -n 40 --no-pager 2>&1 || true)"
         || fail "sans session graphique, athena-client ne doit pas être démarré."
 }
 
+# --- Mode --headless (#222) ----------------------------------------------
+
+remove_gemini_dropin() {
+    rm -f /etc/systemd/system/athena.service.d/e2e.conf
+    systemctl daemon-reload
+}
+
+install_gemini_dropin() {
+    install -d -m 0755 /etc/systemd/system/athena.service.d
+    cat >/etc/systemd/system/athena.service.d/e2e.conf <<'EOF'
+[Service]
+# Clé factice : elle ouvre le transport et le Webhook sans appel réseau.
+# Le validateur réel n'est pas sollicité tant qu'aucune Session ne démarre.
+Environment=GEMINI_API_KEY=athena-e2e-not-a-real-key
+EOF
+    systemctl daemon-reload
+}
+
+# Repart d'une instance neuve sans toucher au programme ni aux journaux : les
+# bases d'auth et de réglages et la clé maître sont l'état de l'Installation.
+reset_auth_state() {
+    systemctl stop athena >/dev/null 2>&1 || true
+    rm -f \
+        /var/lib/athena/auth.db /var/lib/athena/auth.db-wal /var/lib/athena/auth.db-shm \
+        /var/lib/athena/settings.db /var/lib/athena/settings.db-wal /var/lib/athena/settings.db-shm \
+        /var/lib/athena/master.key /var/lib/athena/plugins.json
+    systemctl start athena
+    assert_health
+}
+
+assert_no_master_key_in_home() {
+    local key
+    [[ -f /var/lib/athena/master.key ]] || fail "clé maître absente après l'Installation."
+    key="$(tr -d '[:space:]' </var/lib/athena/master.key)"
+    [[ -n "$key" ]] || fail "clé maître vide."
+    if grep -R -qF -- "$key" /home/tester 2>/dev/null; then
+        fail "une copie de la clé maître existe dans le home de tester."
+    fi
+    if find /home/tester -name 'master.key' -print -quit | grep -q .; then
+        fail "un fichier master.key existe dans le home de tester."
+    fi
+}
+
+wait_for_client_connected() {
+    local body attempt
+    body=""
+    for attempt in $(seq 1 60); do
+        body="$(curl -fsS --max-time 2 "http://127.0.0.1:8768/api/state" 2>/dev/null || true)"
+        if grep -Eq '"connection"[[:space:]]*:[[:space:]]*"connected"' <<<"$body"; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail "le client n'a pas atteint « connected » en 60 s : ${body:-aucune réponse}"
+}
+
+assert_no_browser_opened() {
+    if [[ -s /tmp/opened-urls ]]; then
+        fail "le mode --headless a ouvert un navigateur : $(cat /tmp/opened-urls)"
+    fi
+}
+
+assert_token_not_persisted_in_logs() {
+    local token logfile
+    token="$(sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\(ath_[^"]*\)".*/\1/p' \
+        /home/tester/.config/athena/client.json)"
+    [[ -n "$token" ]] || fail "aucun Jeton dans ~/.config/athena/client.json."
+    for logfile in /tmp/*.log; do
+        [[ -f "$logfile" ]] || continue
+        if grep -qF -- "$token" "$logfile" 2>/dev/null; then
+            fail "le Jeton apparaît dans la sortie persistée $logfile."
+        fi
+    done
+    if grep -R -qF -- "$token" /var/log/athena 2>/dev/null; then
+        fail "le Jeton apparaît dans /var/log/athena."
+    fi
+}
+
+run_headless_scenarios() {
+    local config
+
+    start_user_manager
+
+    log "headless (a) : clé Gemini invalide, refus lisible, code 3"
+    remove_gemini_dropin
+    reset_auth_state
+    assert_setup_required_true
+    : >/tmp/opened-urls
+    as_tester env DISPLAY=:0 expect -f "$HEADLESS_EXPECT_SCRIPT" \
+        "$ARCHIVE" 1 invalid 3 "$HEADLESS_LOG" \
+        || fail "le scénario --headless avec clé Gemini invalide a échoué."
+    assert_active
+    assert_health
+    assert_setup_required_false
+    assert_session_flag installation_complete false
+    assert_session_flag gemini_configured false
+    grep -qi "clé Gemini refusée" "$HEADLESS_LOG" \
+        || fail "le refus de la clé Gemini n'est pas lisible dans le journal headless."
+    grep -qi "incompl" "$HEADLESS_LOG" \
+        || fail "le journal headless n'annonce pas une Installation incomplète."
+    assert_no_browser_opened
+    assert_no_master_key_in_home
+
+    log "headless (b) : clé effective par drop-in, Entrée, Jeton, client connecté"
+    reset_auth_state
+    install_gemini_dropin
+    systemctl restart athena
+    assert_health
+    assert_setup_required_true
+    assert_session_flag gemini_configured true
+    as_tester systemctl --user stop athena-client >/dev/null 2>&1 || true
+    : >/tmp/opened-urls
+    as_tester env DISPLAY=:0 expect -f "$HEADLESS_EXPECT_SCRIPT" \
+        "$ARCHIVE" 2 skip 0 "$HEADLESS_LOG_COMPLETE" \
+        || fail "le scénario --headless complet a échoué."
+    assert_active
+    assert_health
+    assert_setup_required_false
+    assert_session_flag installation_complete true
+    assert_session_flag gemini_configured true
+    assert_no_browser_opened
+    assert_no_master_key_in_home
+
+    config="/home/tester/.config/athena/client.json"
+    [[ "$(stat -c '%a' "$(dirname "$config")")" == "700" ]] \
+        || fail "le dossier de couplage doit être 0700."
+    [[ "$(stat -c '%a' "$config")" == "600" ]] \
+        || fail "$config doit être 0600, obtenu $(stat -c '%a' "$config")."
+    grep -Eq '"server_url"[[:space:]]*:[[:space:]]*"ws://127.0.0.1:8765"' "$config" \
+        || fail "server_url attendu dans $config : $(cat "$config")"
+    grep -Eq '"access_token"[[:space:]]*:[[:space:]]*"ath_[^"]+"' "$config" \
+        || fail "access_token attendu dans $config : $(cat "$config")"
+    wait_for_client_connected
+    assert_token_not_persisted_in_logs
+    assert_loopback
+}
+
 # --- Préparation ----------------------------------------------------------
 
 [[ -f "$ARCHIVE" ]] || fail "archive absente : $ARCHIVE (lancez run.py --archive …)."
 [[ -f "$EXPECT_SCRIPT" ]] || fail "script expect absent : $EXPECT_SCRIPT."
 [[ -f "$CLIENT_EXPECT_SCRIPT" ]] || fail "script expect absent : $CLIENT_EXPECT_SCRIPT."
 [[ -f "$CONSOLE_EXPECT_SCRIPT" ]] || fail "script expect absent : $CONSOLE_EXPECT_SCRIPT."
+[[ -f "$HEADLESS_EXPECT_SCRIPT" ]] || fail "script expect absent : $HEADLESS_EXPECT_SCRIPT."
 
 log "préparation de /work"
 mkdir -p /work
@@ -440,8 +601,12 @@ assert_setup_required_false
 
 run_client_scenarios
 
+# --- Mode --headless (#222) ----------------------------------------------
+
+run_headless_scenarios
+
 distro_id="inconnue"
 if [[ -r /etc/os-release ]]; then
     distro_id="$(. /etc/os-release && printf '%s' "${ID:-inconnue}")"
 fi
-log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence et client vérifiés"
+log "OK : installation ${distro_id}, refus, loopback, Compte, mode Console, idempotence, client et --headless vérifiés"
