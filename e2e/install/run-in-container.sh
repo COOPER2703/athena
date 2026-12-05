@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 #
-# Scénarios exécutés DANS le conteneur systemd Debian (#219).
+# Scénarios exécutés DANS le conteneur systemd Debian (#219/#220).
 #
 # `run.py` copie l'archive réelle et ce script dans /work, puis lance :
 #   * refus root, port occupé, distribution inconnue (avant toute écriture) ;
 #   * installation réelle via `expect` en tant que `tester` ;
 #   * assertions service/santé/SPA/loopback/propriétaires/modes ;
 #   * création du Compte, drop-in GEMINI_API_KEY factice pour ouvrir 8765/8766,
-#     second passage idempotent sans perte de données.
+#     second passage idempotent sans perte de données ;
+#   * client desktop (#220) : menu 2, fichier 0600/0700 sans Jeton, unité
+#     `systemd --user` activée, page `/api/state`, puis scénario sans session
+#     graphique (unité non démarrée).
 #
 # Le redémarrage du conteneur (boot) est piloté par run.py.
 
@@ -16,7 +19,10 @@ set -Eeuo pipefail
 readonly ARCHIVE="/work/archive.tar.gz"
 readonly INSTALL="/work/install.sh"
 readonly EXPECT_SCRIPT="/work/expect/server-ok.exp"
+readonly CLIENT_EXPECT_SCRIPT="/work/expect/client.exp"
 readonly LOG="/tmp/install.log"
+readonly CLIENT_LOG="/tmp/client.log"
+readonly CLIENT_LOG_NOGUI="/tmp/client-nogui.log"
 
 fail() {
     printf 'ECHEC : %s\n' "$*" >&2
@@ -125,14 +131,128 @@ assert_setup_required_false() {
     fi
 }
 
+# --- Client desktop (#220) ------------------------------------------------
+
+# Environnement commun au gestionnaire systemd --user de `tester`. Le home est
+# explicite : `runuser` sans `--login` ne le remplace pas.
+as_tester() {
+    runuser -u tester -- env \
+        HOME=/home/tester \
+        XDG_RUNTIME_DIR=/run/user/1000 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+        "$@"
+}
+
+# Même environnement, sans session graphique simulée.
+as_tester_nodisplay() {
+    runuser -u tester -- env \
+        -u DISPLAY \
+        -u WAYLAND_DISPLAY \
+        HOME=/home/tester \
+        XDG_RUNTIME_DIR=/run/user/1000 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+        "$@"
+}
+
+start_user_manager() {
+    log "démarrage du gestionnaire systemd --user de tester (user@1000.service)"
+    loginctl enable-linger tester >/dev/null 2>&1 || true
+    install -d -o tester -g tester -m 0700 /run/user/1000
+    systemctl start user@1000.service || true
+
+    local attempt state
+    for attempt in $(seq 1 30); do
+        state="$(as_tester systemctl --user is-system-running 2>/dev/null || true)"
+        case "$state" in
+            running|degraded) return 0 ;;
+        esac
+        sleep 1
+    done
+    fail "le gestionnaire systemd --user de tester n'a pas démarré (état : ${state:-inconnu})."
+}
+
+client_unit_state() {
+    as_tester systemctl --user "$1" athena-client 2>/dev/null | tr -d '[:space:]' || true
+}
+
+run_client_scenarios() {
+    local config config_dir unit body attempt state
+
+    start_user_manager
+
+    log "scénario client : menu 2, session graphique simulée"
+    as_tester env DISPLAY=:0 expect -f "$CLIENT_EXPECT_SCRIPT" "$ARCHIVE" "$CLIENT_LOG" \
+        || fail "le scénario client (menu 2, session graphique) a échoué."
+
+    grep -q "choix : Serveur + client desktop" "$CLIENT_LOG" \
+        || fail "le menu n'a pas enregistré le choix « Serveur + client desktop »."
+    log "scénario client : sans micro (avertissement, page vivante)"
+    grep -qi "micro\|Veille" "$CLIENT_LOG" \
+        || fail "l'avertissement micro/Veille est absent du journal client."
+    grep -q "rien à réinstaller" "$CLIENT_LOG" \
+        || fail "le scénario client aurait dû être un no-op serveur (même version)."
+
+    config_dir="/home/tester/.config/athena"
+    config="$config_dir/client.json"
+    [[ -d "$config_dir" ]] || fail "dossier de couplage absent : $config_dir."
+    [[ "$(stat -c '%a' "$config_dir")" == "700" ]] \
+        || fail "$config_dir doit être 0700, obtenu $(stat -c '%a' "$config_dir")."
+    [[ -f "$config" ]] || fail "fichier de couplage absent : $config."
+    [[ "$(stat -c '%a' "$config")" == "600" ]] \
+        || fail "$config doit être 0600, obtenu $(stat -c '%a' "$config")."
+    grep -q '"server_url"[[:space:]]*:[[:space:]]*"ws://127.0.0.1:8765"' "$config" \
+        || fail "server_url attendu dans $config : $(cat "$config")"
+    if grep -qi "access_token" "$config"; then
+        fail "le mode Console ne doit écrire aucun Jeton dans $config."
+    fi
+
+    unit="/home/tester/.config/systemd/user/athena-client.service"
+    [[ -f "$unit" ]] || fail "unité client absente : $unit."
+    state="$(client_unit_state is-enabled)"
+    [[ "$state" == "enabled" ]] \
+        || fail "athena-client devrait être enabled (état : ${state:-inconnu})."
+    state="$(client_unit_state is-active)"
+    [[ "$state" == "active" ]] || fail "athena-client devrait être actif en session graphique simulée (état : ${state:-inconnu}).
+$(as_tester journalctl --user -u athena-client -n 40 --no-pager 2>&1 || true)"
+
+    log "assertion GET /api/state (aucun Jeton en mode Console)"
+    body=""
+    for attempt in $(seq 1 30); do
+        body="$(curl -fsS --max-time 2 "http://127.0.0.1:8768/api/state" 2>/dev/null || true)"
+        [[ -n "$body" ]] && break
+        sleep 1
+    done
+    [[ -n "$body" ]] || fail "GET http://127.0.0.1:8768/api/state ne répond pas."
+    grep -Eq '"token_configured"[[:space:]]*:[[:space:]]*false' <<<"$body" \
+        || fail "token_configured devrait être false en mode Console : $body"
+
+    log "scénario client : sans session graphique (unité installée, non démarrée)"
+    as_tester systemctl --user stop athena-client >/dev/null 2>&1 || true
+    as_tester_nodisplay expect -f "$CLIENT_EXPECT_SCRIPT" "$ARCHIVE" "$CLIENT_LOG_NOGUI" \
+        || fail "le scénario client sans session graphique a échoué."
+    grep -q "prochaine ouverture de session" "$CLIENT_LOG_NOGUI" \
+        || fail "le message « prochaine ouverture de session » est absent."
+    state="$(client_unit_state is-enabled)"
+    [[ "$state" == "enabled" ]] \
+        || fail "sans session graphique, l'unité doit rester enabled (état : ${state:-inconnu})."
+    state="$(client_unit_state is-active)"
+    [[ "$state" != "active" ]] \
+        || fail "sans session graphique, athena-client ne doit pas être démarré."
+}
+
 # --- Préparation ----------------------------------------------------------
 
 [[ -f "$ARCHIVE" ]] || fail "archive absente : $ARCHIVE (lancez run.py --archive …)."
 [[ -f "$EXPECT_SCRIPT" ]] || fail "script expect absent : $EXPECT_SCRIPT."
+[[ -f "$CLIENT_EXPECT_SCRIPT" ]] || fail "script expect absent : $CLIENT_EXPECT_SCRIPT."
 
 log "préparation de /work"
 mkdir -p /work
 chmod 0644 "$ARCHIVE"
+# run.py copie le tarball sous un nom neutre ; le manifeste voisin est
+# recalculé ici pour exercer le vrai chemin SHA-256 de install.sh sans
+# dépendre du nom publié.
+( cd /work && sha256sum "$(basename "$ARCHIVE")" >SHA256SUMS )
 tar -xzf "$ARCHIVE" -C /work athena/install.sh
 install -m 0755 /work/athena/install.sh "$INSTALL"
 rm -rf /work/athena
@@ -248,4 +368,8 @@ assert_setup_required_false
 [[ "$(readlink -f /opt/athena/current)" == "$link_before" ]] \
     || fail "le second passage a changé la version active."
 
-log "OK : installation Debian, refus, loopback, Compte et idempotence vérifiés"
+# --- Client desktop (#220) ------------------------------------------------
+
+run_client_scenarios
+
+log "OK : installation Debian, refus, loopback, Compte, idempotence et client vérifiés"

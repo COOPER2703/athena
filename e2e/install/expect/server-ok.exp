@@ -1,8 +1,8 @@
 #!/usr/bin/expect -f
 #
 # Pilote le vrai install.sh par un pty, comme un utilisateur devant un
-# terminal. Il n'y a aucune invite dans #219, mais passer par expect dès
-# maintenant prépare le mode Console (#221) et headless (#222).
+# terminal. Il choisit « 1) Serveur seul » au menu initial (#220) : ce scénario
+# reste celui du Serveur seul de #219.
 #
 # Usage : server-ok.exp <archive.tar.gz> [log]
 # Sortie : 0 si install.sh rend 0, sinon son code (ou 1 sur délai).
@@ -27,6 +27,10 @@ if {$logfile ne ""} {
 spawn bash /work/install.sh --archive $archive
 
 expect {
+    -re {Choix \[1\] : } {
+        send "1\r"
+        exp_continue
+    }
     eof {}
     timeout {
         puts stderr "ECHEC : install.sh n'a pas terminé dans le délai imparti."

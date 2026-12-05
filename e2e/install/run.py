@@ -177,7 +177,7 @@ def copy_harness(name: str, archive: Path) -> None:
 
 
 def run_main_scenario(name: str) -> None:
-    log("scénarios : refus, installation, loopback, Compte, seconde passe")
+    log("scénarios : refus, installation, loopback, Compte, seconde passe, client")
     docker("exec", name, "bash", "/work/run-in-container.sh")
 
 

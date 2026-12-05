@@ -6,7 +6,7 @@ Accepté — 2026-12-01.
 
 Complète l'ADR-0028 (Déploiement local natif) et fixe les décisions de
 l'installeur serveur (#219). L'unité du client desktop est détaillée par
-l'ADR-0030 (à venir, ticket #220).
+l'ADR-0030 (Capacités client, ticket #220).
 
 ## Contexte
 
