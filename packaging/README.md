@@ -30,7 +30,10 @@ Le script :
    `quay.io/pypa/manylinux_2_28_x86_64` (CUDA retiré, torch CPU) ; PyAudio, compilé
    depuis les sources, est réparé par `auditwheel repair` puis vérifié : le build
    **échoue** si son wheel n'est pas tagué `manylinux_2_28_x86_64`, car il serait
-   alors ininstallable sur Debian 13 ou Ubuntu 24.04 ;
+   alors ininstallable sur Debian 13 ou Ubuntu 24.04. Le wheelhouse et son
+   installation utilisent `--ignore-requires-python` pour `backports-strenum`
+   (wheel purement Python déclaré `< 3.11` par `ai-edge-litert`, mais présent dans
+   le lock 3.12) ; le reste du wheelhouse vient du lock figé ;
 3. installe CPython 3.12 autonome et le normalise en `python/bin/python3.12` ;
 4. préchauffe `all-MiniLM-L6-v2` dans `models/` depuis le wheelhouse, hors ligne ;
 5. assemble `athena/`, écrit `VERSION` et le `SHA256SUMS` interne, puis le tarball ;

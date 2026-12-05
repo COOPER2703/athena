@@ -698,9 +698,12 @@ install_release() {
         fi
         die 2 "création du venv impossible (ensurepip absent de l'interpréteur autonome ?)."
     fi
+    # `--ignore-requires-python` couvre `backports-strenum`, wheel purement
+    # Python déclaré `< 3.11` par ai-edge-litert mais présent dans le lock 3.12.
     if ! privileged_status "installation du wheelhouse hors ligne (pip --no-index)" \
         "$target/venv/bin/python" -m pip install \
-        --disable-pip-version-check --no-index --find-links "$target/wheelhouse" athena; then
+        --disable-pip-version-check --ignore-requires-python \
+        --no-index --find-links "$target/wheelhouse" athena; then
         privileged_soft "retrait du répertoire incomplet $target" \
             rm -rf -- "$target" || true
         if (( had_previous == 1 )); then

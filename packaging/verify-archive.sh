@@ -195,6 +195,7 @@ step "venv et installation hors ligne"
 "$python312" -m venv "$release/venv" \
     || fail "création du venv impossible (ensurepip absent de l'interpréteur autonome ?)."
 "$release/venv/bin/python" -m pip install \
+    --ignore-requires-python \
     --no-index --find-links "$release/wheelhouse" athena \
     || fail "installation du wheelhouse hors ligne impossible."
 "$release/venv/bin/python" - <<'PY' || fail "vérification des imports en échec."

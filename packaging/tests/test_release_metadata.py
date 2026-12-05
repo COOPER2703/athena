@@ -161,3 +161,23 @@ def test_a_lying_sha256sums_is_refused(tmp_path: Path) -> None:
     assert result.returncode == 1, output
     assert "sha-256" in output
     assert "invalide" in output
+
+
+def test_wheelhouse_tolere_backports_strenum_en_python_312() -> None:
+    """Le wheel `backports-strenum` est déclaré `< 3.11` mais fonctionne en 3.12.
+
+    Sans `--ignore-requires-python`, l'installation hors ligne du wheelhouse
+    échoue sur ce paquet purement Python que le lock inclut pour Linux.
+    """
+    dockerfile = (REPO_ROOT / "packaging" / "Dockerfile.release").read_text(
+        encoding="utf-8"
+    )
+    installer = INSTALL_SH.read_text(encoding="utf-8")
+    verifier = (REPO_ROOT / "packaging" / "verify-archive.sh").read_text(
+        encoding="utf-8"
+    )
+
+    assert "backports-strenum" in dockerfile
+    assert dockerfile.count("--ignore-requires-python") >= 2  # build + modèle
+    assert "--ignore-requires-python" in installer
+    assert "--ignore-requires-python" in verifier

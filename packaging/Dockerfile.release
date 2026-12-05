@@ -115,8 +115,13 @@ RUN set -eux; \
         --dest /out/wheelhouse \
         --index-url https://download.pytorch.org/whl/cpu \
         "torch==${torch_version}+cpu"; \
+    # `backports-strenum` est déclaré par ai-edge-litert avec un
+    # `Requires-Python < 3.11`, mais le lock l'inclut sur Linux et le wheel,
+    # purement Python, fonctionne en 3.12. pip refuse pourtant de l'installer :
+    # l'option ci-dessous l'accepte, dans ce wheelhouse figé et hors ligne.
     "$python_bin" -m pip wheel \
         --no-deps \
+        --ignore-requires-python \
         --wheel-dir /out/wheelhouse \
         -r /tmp/requirements-cpu.txt; \
     # PyAudio est compilé ici, pas depuis un wheel : pip le tague d'abord
@@ -199,6 +204,7 @@ FROM quay.io/pypa/manylinux_2_28_x86_64 AS models
 COPY --from=wheelhouse /out/wheelhouse /wheelhouse
 RUN /opt/python/cp312-cp312/bin/python -m venv /opt/model-venv \
  && /opt/model-venv/bin/python -m pip install \
+      --ignore-requires-python \
       --no-index --find-links /wheelhouse sentence-transformers \
  && HF_HOME=/out/models /opt/model-venv/bin/python -c \
       "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')" \
