@@ -216,8 +216,21 @@ def wait_systemd(distro: Distro, name: str | None = None, timeout: int = 120) ->
         text=True,
         check=False,
     )
+    state = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            "{{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}",
+            container,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     fail(
         f"systemd n'a pas démarré dans {container} en {timeout} s.\n"
+        f"état : {(state.stdout or '').strip() or 'inconnu'}\n"
         f"--- docker logs ---\n{logs.stdout}{logs.stderr}",
         distro=distro,
     )
@@ -367,6 +380,10 @@ def run_distro(
         copy_harness(distro, archive)
         run_main_scenario(distro)
         run_disk_refusal(distro)
+        # Le test de disque a rempli son rôle : son conteneur systemd n'a plus
+        # à partager le cgroup de l'hôte pendant le redémarrage du conteneur
+        # principal, ce qui rend le boot plus fiable et plus rapide.
+        remove_container(distro.disk_container)
         assert_service_after_boot(distro)
         run_lifecycle_scenario(distro)
     finally:

@@ -309,6 +309,38 @@ def test_check_ports_accepts_8768_when_the_client_unit_is_active() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_check_ports_accepts_8768_held_by_the_users_client_without_user_systemd() -> (
+    None
+):
+    """Mise à jour depuis un TTY/SSH : `systemctl --user` échoue mais 8768 reste ours."""
+    result = source_bash(
+        'ss() { printf "State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n"; '
+        'printf "LISTEN 0 128 127.0.0.1:8768 0.0.0.0:* users:(\\"python\\",pid=4242,fd=4)\\n"; }\n'
+        "systemctl() { return 1; }\n"
+        "id() { printf '1000\\n'; }\n"
+        'ps() { if [[ "$*" == *"-o uid="* ]]; then printf "1000\\n"; '
+        'else printf "/opt/athena/current/venv/bin/python -m client\\n"; fi; }\n'
+        "check_ports",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_check_ports_refuses_8768_held_by_another_users_process() -> None:
+    result = source_bash(
+        'ss() { printf "State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n"; '
+        'printf "LISTEN 0 128 127.0.0.1:8768 0.0.0.0:* users:(\\"python\\",pid=4242,fd=4)\\n"; }\n'
+        "systemctl() { return 1; }\n"
+        "id() { printf '1000\\n'; }\n"
+        'ps() { if [[ "$*" == *"-o uid="* ]]; then printf "1001\\n"; '
+        'else printf "python -m http.server 8768\\n"; fi; }\n'
+        "check_ports",
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "8768" in (result.stdout + result.stderr)
+
+
 # --- 6. Version demandée --------------------------------------------------
 
 

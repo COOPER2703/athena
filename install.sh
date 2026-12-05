@@ -410,6 +410,35 @@ require_x86_64() {
     esac
 }
 
+# PID qui écoutent sur un port TCP, d'après `ss -p` (processus visibles de
+# l'utilisateur courant). Vide si `ss` ne peut pas les nommer.
+listening_pids() {
+    local port="$1"
+    ss -ltnpH "sport = :${port}" 2>/dev/null \
+        | grep -o 'pid=[0-9]*' \
+        | cut -d= -f2 \
+        | sort -u \
+        || true
+}
+
+# Vrai quand le port est tenu par le client desktop de l'utilisateur courant.
+# C'est le cas d'un re-run ou d'une mise à jour lancés depuis un TTY/SSH sans
+# bus de session : `systemctl --user` échoue alors que le client tourne. On
+# n'accepte que le processus de cet utilisateur dont la ligne de commande est
+# bien le client, jamais un écouteur quelconque sur 8768.
+port_held_by_current_client() {
+    local port="$1" pid uid cmd
+    for pid in $(listening_pids "$port"); do
+        uid="$(ps -o uid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+        [[ -n "$uid" && "$uid" == "$(id -u)" ]] || continue
+        cmd="$(ps -o args= -p "$pid" 2>/dev/null || true)"
+        case "$cmd" in
+            *"-m client"*|*athena-client*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # Refuse un port tenu par un autre processus, mais accepte ceux déjà tenus par
 # le service qui les possède : c'est ce qui rend un re-run un no-op.
 # 8765-8767 sont les Surfaces du Serveur (`athena.service`) ; 8768 est la page
@@ -437,7 +466,12 @@ check_ports() {
             local owned=0
             case "$port" in
                 8765|8766|8767) [[ "$athena_active" -eq 1 ]] && owned=1 ;;
-                8768) [[ "$client_active" -eq 1 ]] && owned=1 ;;
+                8768)
+                    [[ "$client_active" -eq 1 ]] && owned=1
+                    if [[ "$owned" -eq 0 ]] && port_held_by_current_client "$port"; then
+                        owned=1
+                    fi
+                    ;;
             esac
             if [[ "$owned" -eq 1 ]]; then
                 log "port $port déjà tenu par son service actif (re-run accepté)"
